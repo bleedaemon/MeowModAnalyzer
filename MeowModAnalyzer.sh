@@ -1385,10 +1385,21 @@ is_skipped_jar_path() {
     [ -z "$base" ] && return 1
     lb=$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')
     case "$lb" in
-        minecraft*.jar|forge-*.jar|neoforge-*.jar|fabric-loader*.jar|quilt-loader*.jar|authlib*.jar|brigadier*.jar|datafixerupper*.jar|log4j*.jar|netty*.jar|guava*.jar|gson*.jar|asm-*.jar|jopt-simple*.jar|commons-*.jar|slf4j*.jar|lwjgl*.jar|jna*.jar|joml*.jar|oshi*.jar|text2speech*.jar)
+        minecraft*.jar*|forge-*.jar*|neoforge-*.jar*|fabric-loader*.jar*|quilt-loader*.jar*|authlib*.jar*|brigadier*.jar*|datafixerupper*.jar*|log4j*.jar*|netty*.jar*|guava*.jar*|gson*.jar*|asm-*.jar*|jopt-simple*.jar*|commons-*.jar*|slf4j*.jar*|lwjgl*.jar*|jna*.jar*|joml*.jar*|oshi*.jar*|text2speech*.jar*)
             return 0 ;;
-        gradle-wrapper*.jar|remapped.*.jar|remapped-*.jar)
+        gradle-wrapper*.jar*|remapped.*.jar*|remapped-*.jar*)
             return 0 ;;
+    esac
+    return 1
+}
+
+# Renamed mods such as example.jar.disabled or mod.lol.jar.prox are still JARs.
+# Match .jar as an extension segment, not only as the final suffix.
+is_jar_candidate() {
+    local n=${1##*/}
+    n=${n##*\\}
+    case "$n" in
+        *.jar|*.jar.?*) return 0 ;;
     esac
     return 1
 }
@@ -1408,6 +1419,7 @@ is_skipped_archive_entry() { # entry path inside an archive
 add_jar_file() {
     local p=$1
     [ -f "$p" ] && [ -r "$p" ] || return 0
+    is_jar_candidate "$p" || return 0
     is_skipped_jar_path "$p" && return 0
     jarFiles+=("$p")
 }
@@ -1417,7 +1429,7 @@ collect_mods_dir_jars() { # dir
     [ -d "$dir" ] || return 0
     while IFS= read -r j; do
         [ -n "$j" ] && add_jar_file "$j"
-    done < <(find "$dir" -maxdepth 1 -type f -iname '*.jar' 2>/dev/null)
+    done < <(find "$dir" -maxdepth 1 -type f \( -iname '*.jar' -o -iname '*.jar.*' \) 2>/dev/null)
 }
 
 collect_launcher_jars() {
@@ -1486,7 +1498,7 @@ extract_archive_jars() { # archive index
                     base=${entry##*/}
                     [ -n "$base" ] || continue
                     unzip -p "$archive" "$entry" > "$dest/$base" 2>/dev/null || rm -f "$dest/$base"
-                done < <(unzip -Z1 "$archive" 2>/dev/null | grep -iE '\.jar$')
+                done < <(unzip -Z1 "$archive" 2>/dev/null | grep -iE '\.jar(\.[^./\\]+)*$')
             fi
             ;;
         *.tar.gz|*.tgz|*.tar)
@@ -1497,7 +1509,7 @@ extract_archive_jars() { # archive index
                     base=${entry##*/}
                     [ -n "$base" ] || continue
                     tar -xOf "$archive" "$entry" > "$dest/$base" 2>/dev/null || rm -f "$dest/$base"
-                done < <(tar -tf "$archive" 2>/dev/null | grep -iE '\.jar$')
+                done < <(tar -tf "$archive" 2>/dev/null | grep -iE '\.jar(\.[^./\\]+)*$')
             fi
             ;;
         *.rar)
@@ -1508,9 +1520,9 @@ extract_archive_jars() { # archive index
                     base=${entry##*/}
                     [ -n "$base" ] || continue
                     unrar p -inul "$archive" "$entry" > "$dest/$base" 2>/dev/null || rm -f "$dest/$base"
-                done < <(unrar lb "$archive" 2>/dev/null | grep -iE '\.jar$')
+                done < <(unrar lb "$archive" 2>/dev/null | grep -iE '\.jar(\.[^./\\]+)*$')
             elif command -v 7z >/dev/null 2>&1; then
-                7z x -y -o"$dest" "$archive" '*.jar' >/dev/null 2>&1 || true
+                7z x -y -o"$dest" "$archive" '*.jar' '*.jar.*' >/dev/null 2>&1 || true
             elif command -v bsdtar >/dev/null 2>&1; then
                 while IFS= read -r entry; do
                     [ -n "$entry" ] || continue
@@ -1518,14 +1530,14 @@ extract_archive_jars() { # archive index
                     base=${entry##*/}
                     [ -n "$base" ] || continue
                     bsdtar -xOf "$archive" "$entry" > "$dest/$base" 2>/dev/null || rm -f "$dest/$base"
-                done < <(bsdtar -tf "$archive" 2>/dev/null | grep -iE '\.jar$')
+                done < <(bsdtar -tf "$archive" 2>/dev/null | grep -iE '\.jar(\.[^./\\]+)*$')
             elif command -v unar >/dev/null 2>&1; then
                 unar -q -o "$dest" "$archive" >/dev/null 2>&1 || true
             fi
             ;;
         *.7z)
             if command -v 7z >/dev/null 2>&1; then
-                7z x -y -o"$dest" "$archive" '*.jar' >/dev/null 2>&1 || true
+                7z x -y -o"$dest" "$archive" '*.jar' '*.jar.*' >/dev/null 2>&1 || true
             elif command -v bsdtar >/dev/null 2>&1; then
                 while IFS= read -r entry; do
                     [ -n "$entry" ] || continue
@@ -1533,14 +1545,14 @@ extract_archive_jars() { # archive index
                     base=${entry##*/}
                     [ -n "$base" ] || continue
                     bsdtar -xOf "$archive" "$entry" > "$dest/$base" 2>/dev/null || rm -f "$dest/$base"
-                done < <(bsdtar -tf "$archive" 2>/dev/null | grep -iE '\.jar$')
+                done < <(bsdtar -tf "$archive" 2>/dev/null | grep -iE '\.jar(\.[^./\\]+)*$')
             fi
             ;;
     esac
 
     while IFS= read -r entry; do
         [ -n "$entry" ] && add_jar_file "$entry"
-    done < <(find "$dest" -type f -iname '*.jar' 2>/dev/null)
+    done < <(find "$dest" -type f \( -iname '*.jar' -o -iname '*.jar.*' \) 2>/dev/null)
 }
 
 collect_system_jars() {
@@ -1577,13 +1589,13 @@ collect_system_jars() {
             [ -n "$f" ] || continue
             lf=$(printf '%s' "$f" | tr '[:upper:]' '[:lower:]')
             case "$lf" in
-                *.jar) add_jar_file "$f" ;;
-                *)     archives+=("$f") ;;
+                *.jar|*.jar.*) add_jar_file "$f" ;;
+                *)             archives+=("$f") ;;
             esac
         done < <(find "$root" \
             -path "$TMPROOT" -prune -o \
             "${prune[@]}" -o \
-            -type f \( -iname '*.jar' -o -iname '*.zip' -o -iname '*.mcpack' -o -iname '*.tar.gz' -o -iname '*.tgz' -o -iname '*.tar' -o -iname '*.rar' -o -iname '*.7z' \) -print 2>/dev/null)
+            -type f \( -iname '*.jar' -o -iname '*.jar.*' -o -iname '*.zip' -o -iname '*.mcpack' -o -iname '*.tar.gz' -o -iname '*.tgz' -o -iname '*.tar' -o -iname '*.rar' -o -iname '*.7z' \) -print 2>/dev/null)
     done
 
     printf '%s   archives found: %s%s\n' "$C_GRAY" "${#archives[@]}" "$C_RESET"

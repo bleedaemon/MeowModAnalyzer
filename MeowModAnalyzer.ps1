@@ -136,20 +136,30 @@ function Test-SkipJarPath {
     if ($lp -match '(^|\\)\.fabric\\processedmods(\\|$)') { return $true }
     if ($lp -match '\\(libraries|versions|runtime|jre|jdk|\.gradle|\.m2|loom-cache)\\') { return $true }
 
-    $name = [System.IO.Path]::GetFileName($p).ToLowerInvariant()
-    foreach ($pat in @('minecraft*.jar','forge-*.jar','neoforge-*.jar','fabric-loader*.jar','quilt-loader*.jar',
-                       'authlib*.jar','brigadier*.jar','datafixerupper*.jar','log4j*.jar','netty*.jar','guava*.jar',
-                       'gson*.jar','asm-*.jar','jopt-simple*.jar','commons-*.jar','slf4j*.jar','lwjgl*.jar',
-                       'jna*.jar','joml*.jar','oshi*.jar','text2speech*.jar',
-                       'gradle-wrapper*.jar','remapped.*.jar','remapped-*.jar')) {
+    $name = [System.IO.Path]::GetFileName($Path).ToLowerInvariant()
+    foreach ($pat in @('minecraft*.jar*','forge-*.jar*','neoforge-*.jar*','fabric-loader*.jar*','quilt-loader*.jar*',
+                       'authlib*.jar*','brigadier*.jar*','datafixerupper*.jar*','log4j*.jar*','netty*.jar*','guava*.jar*',
+                       'gson*.jar*','asm-*.jar*','jopt-simple*.jar*','commons-*.jar*','slf4j*.jar*','lwjgl*.jar*',
+                       'jna*.jar*','joml*.jar*','oshi*.jar*','text2speech*.jar*',
+                       'gradle-wrapper*.jar*','remapped.*.jar*','remapped-*.jar*')) {
         if ($name -like $pat) { return $true }
     }
     return $false
 }
 
+# A mod can be renamed to disable it (example.jar.disabled, mod.jar.prox,
+# mod.lol.jar.prox). Treat .jar as a real extension segment, not only as the
+# final suffix, so those files are still scanned.
+function Test-JarCandidate {
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
+    return ($Name -match '(?i)\.jar(?:\.[^.\\/]+)*$')
+}
+
 function Add-JarFile {
     param([string]$Path, [string]$Origin)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    if (-not (Test-JarCandidate ([System.IO.Path]::GetFileName($Path)))) { return }
     if (Test-SkipJarPath $Path) { return }
     try { $full = (Resolve-Path -LiteralPath $Path).Path } catch { return }
     if (-not $script:JarSeen.Add($full)) { return }
@@ -206,7 +216,7 @@ function Get-ModsDirJars {
     param([string]$Dir)
     if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { return }
     Get-ChildItem -LiteralPath $Dir -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Extension -ieq '.jar' } |
+        Where-Object { Test-JarCandidate $_.Name } |
         ForEach-Object { Add-JarFile $_.FullName }
 }
 
@@ -285,7 +295,7 @@ function Expand-ArchiveJars {
             $zip = [System.IO.Compression.ZipFile]::OpenRead($Archive)
             try {
                 foreach ($entry in $zip.Entries) {
-                    if ($entry.FullName -notmatch '(?i)\.jar$') { continue }
+                    if (-not (Test-JarCandidate $entry.FullName)) { continue }
                     if (Test-SkipArchiveEntry $entry.FullName) { continue }
                     $base = [System.IO.Path]::GetFileName($entry.FullName)
                     if (-not $base) { continue }
@@ -299,9 +309,9 @@ function Expand-ArchiveJars {
     elseif ($fileName -like '*.tar.gz' -or $fileName -like '*.tgz' -or $ext -eq '.tar') {
         $tar = Get-Command tar -ErrorAction SilentlyContinue
         if ($tar) {
-            & $tar.Source -xf $Archive -C $dest '*.jar' '*.JAR' 2>$null | Out-Null
+            & $tar.Source -xf $Archive -C $dest '*.jar' '*.JAR' '*.jar.*' '*.JAR.*' 2>$null | Out-Null
             if ($LASTEXITCODE -ne 0) {
-                & $tar.Source -xf $Archive -C $dest '*.jar' 2>$null | Out-Null
+                & $tar.Source -xf $Archive -C $dest '*.jar' '*.jar.*' 2>$null | Out-Null
             }
         }
     }
@@ -309,21 +319,21 @@ function Expand-ArchiveJars {
         $seven = Get-Command 7z -ErrorAction SilentlyContinue
         if (-not $seven) { $seven = Get-Command 7za -ErrorAction SilentlyContinue }
         if ($seven) {
-            & $seven.Source x -y ("-o{0}" -f $dest) $Archive '*.jar' 2>$null | Out-Null
+            & $seven.Source x -y ("-o{0}" -f $dest) $Archive '*.jar' '*.jar.*' 2>$null | Out-Null
         }
         elseif ($ext -eq '.rar') {
             $unrar = Get-Command unrar -ErrorAction SilentlyContinue
             if ($unrar) {
-                & $unrar.Source x -o+ -inul $Archive '*.jar' ($dest + [System.IO.Path]::DirectorySeparatorChar) 2>$null | Out-Null
+                & $unrar.Source x -o+ -inul $Archive '*.jar' '*.jar.*' ($dest + [System.IO.Path]::DirectorySeparatorChar) 2>$null | Out-Null
             } else {
                 $bsdtar = Get-Command bsdtar -ErrorAction SilentlyContinue
-                if ($bsdtar) { & $bsdtar.Source -xf $Archive -C $dest '*.jar' 2>$null | Out-Null }
+                if ($bsdtar) { & $bsdtar.Source -xf $Archive -C $dest '*.jar' '*.jar.*' 2>$null | Out-Null }
             }
         }
     }
 
     Get-ChildItem -LiteralPath $dest -Recurse -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Extension -ieq '.jar' } |
+        Where-Object { Test-JarCandidate $_.Name } |
         ForEach-Object { Add-JarFile -Path $_.FullName -Origin $Archive }
 }
 
@@ -343,7 +353,7 @@ function Add-SystemJars {
                 foreach ($file in [System.IO.Directory]::EnumerateFiles($dir)) {
                     $ext  = [System.IO.Path]::GetExtension($file).ToLowerInvariant()
                     $name = [System.IO.Path]::GetFileName($file).ToLowerInvariant()
-                    if ($ext -eq '.jar') {
+                    if (Test-JarCandidate $name) {
                         Add-JarFile $file
                     }
                     elseif ($ext -eq '.zip' -or $ext -eq '.mcpack' -or $ext -eq '.rar' -or

@@ -41,6 +41,8 @@ The script calculates the **SHA1 hash** of each JAR file and compares it with of
 
 Found mods are classified as **VERIFIED**.
 
+Renamed JARs are scanned as well (for example `mod.jar.disabled` or `mod.lol.jar.prox`).
+
 ---
 
 ### Phase 2: Pattern & String Analysis
