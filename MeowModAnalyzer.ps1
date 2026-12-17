@@ -2009,7 +2009,7 @@ switch ($scopeChoice) {
     }
 }
 
-$defaultThreads = if ($script:scanMode -eq 'custom') { 1 } else { 4 }
+$defaultThreads = if ($script:scanMode -eq 'system') { 12 } elseif ($script:scanMode -eq 'launchers') { 6 } else { 1 }
 $threadInput = (Read-Host "Threads for scan passes 2-4 (1-64, default $defaultThreads)").Trim()
 if ([string]::IsNullOrWhiteSpace($threadInput)) { $script:ThreadCount = $defaultThreads }
 else {
@@ -4195,19 +4195,35 @@ function Get-JvmJarPaths {
 
 function Write-UnknownBoxes {
     param($Mods, $Sources, [switch]$ShowPath)
+    $noTrace = "? (no download trace)"
+    $groups = @{}
     foreach ($mod in $Mods) {
-        $name = if ($ShowPath) { [System.IO.Path]::GetFileName($mod.FileName) } else { $mod.FileName }
-        if ($name.Length -gt 50) { $name = $name.Substring(0,47) + "..." }
+        $si = if ($Sources -and $Sources.ContainsKey($mod.FileName)) { $Sources[$mod.FileName] } else { $null }
+        $src = if ($si -and $si.Display) { [string]$si.Display } elseif ($si -and $si.Label) { [string]$si.Label } else { $noTrace }
+        if (-not $groups.ContainsKey($src)) {
+            $groups[$src] = [System.Collections.Generic.List[object]]::new()
+        }
+        $groups[$src].Add($mod)
+    }
 
-        $si = $Sources[$mod.FileName]
-        $sourceText = if ($si) { "→ Source: $($si.Display)" } else { "→ Source: ? (no download trace)" }
-        if ($sourceText.Length -gt 58) { $sourceText = $sourceText.Substring(0,55) + "..." }
+    $orderedKeys = @($groups.Keys | Where-Object { $_ -ne $noTrace } | Sort-Object)
+    if ($groups.ContainsKey($noTrace)) { $orderedKeys += $noTrace }
 
-        $topLine    = "  ╔═ ? " + $name + " " + ("═" * [Math]::Max(1, 60 - $name.Length)) + "╗"
-        $bottomLine = "  ╚═ " + $sourceText + " " + ("═" * [Math]::Max(1, 62 - $sourceText.Length)) + "╝"
-        Write-Host $topLine    -ForegroundColor Yellow
-        Write-Host $bottomLine -ForegroundColor Yellow
-        if ($ShowPath) { Write-Wrapped -Text $mod.FileName -Indent 5 -Color DarkGray }
+    foreach ($src in $orderedKeys) {
+        $grp = $groups[$src]
+        $header = "Source: $src ($($grp.Count))"
+        if ($header.Length -gt 58) { $header = $header.Substring(0, 55) + "..." }
+        $topLine = "  ╔═ " + $header + " " + ("═" * [Math]::Max(1, 62 - $header.Length)) + "╗"
+        $botLine = "  ╚" + ("═" * 65) + "╝"
+        Write-Host $topLine -ForegroundColor Yellow
+        foreach ($mod in $grp) {
+            $name = if ($ShowPath) { [System.IO.Path]::GetFileName($mod.FileName) } else { $mod.FileName }
+            Write-Host "  ║ " -ForegroundColor Yellow -NoNewline
+            Write-Host "? " -ForegroundColor Yellow -NoNewline
+            Write-Host (Format-Safe $name) -ForegroundColor White
+            if ($ShowPath) { Write-Wrapped -Text $mod.FileName -Indent 6 -Color DarkGray }
+        }
+        Write-Host $botLine -ForegroundColor Yellow
         Write-Host ""
     }
 }
@@ -4694,10 +4710,6 @@ foreach ($jar in $jarFiles) {
     }
 }
 
-Write-Host "🔬 Pass 2 — Deep-scanning all $totalFiles $modWord (incl. every nested archive)..." -ForegroundColor Cyan
-Write-Host "🛡️  Pass 3 — Bypass/injection scan on all $totalFiles $modWord..." -ForegroundColor Magenta
-Write-Host "🔎 Pass 4 — Obfuscation analysis on all $totalFiles $modWord..." -ForegroundColor DarkCyan
-
 $shared = @{
     Code           = $ScanCode
     PatternRegex   = $patternRegex
@@ -4715,6 +4727,14 @@ foreach ($jar in $jarFiles) {
     if ($trustedFiles.ContainsKey($jar.FullName)) { continue }
     $scanItems += @{ Path = $jar.FullName; Name = $jar.FullName; SkipDeep = [bool]$whitelistedFiles.ContainsKey($jar.FullName); SkipObf = [bool]$highDlFiles.ContainsKey($jar.FullName) }
 }
+
+$scanCount      = $scanItems.Count
+$scanWord       = if ($scanCount -eq 1) { "mod" } else { "mods" }
+$skippedTrusted = $totalFiles - $scanCount
+$skipNote       = if ($skippedTrusted -gt 0) { " ($skippedTrusted trusted skipped)" } else { "" }
+Write-Host "🔬 Pass 2 — Deep-scanning $scanCount $scanWord$skipNote (incl. every nested archive)..." -ForegroundColor Cyan
+Write-Host "🛡️  Pass 3 — Bypass/injection scan on $scanCount $scanWord..." -ForegroundColor Magenta
+Write-Host "🔎 Pass 4 — Obfuscation analysis on $scanCount $scanWord..." -ForegroundColor DarkCyan
 
 $scanResults = Invoke-ScanParallel -Items $scanItems
 
@@ -5037,11 +5057,26 @@ try {
     }
     if ($unknownMods.Count -gt 0) {
         $null = $lines.Add(''); $null = $lines.Add('UNKNOWN MODS')
+        $noTrace = '? (no download trace)'
+        $unkGroups = @{}
         foreach ($mod in $unknownMods) {
-            $null = $lines.Add("? $(Get-FullDisplay -Path $mod.FilePath -Name $mod.FileName)")
-            foreach ($extra in (Get-ExtraPaths -Path $mod.FilePath)) { $null = $lines.Add("  ↳ $(Get-FullDisplayForPath -Path $extra)") }
-            $src = if ($sources.ContainsKey($mod.FileName) -and $sources[$mod.FileName].Label) { $sources[$mod.FileName].Label } else { '?' }
-            $null = $lines.Add("  Source: $src")
+            $si = if ($sources -and $sources.ContainsKey($mod.FileName)) { $sources[$mod.FileName] } else { $null }
+            $src = if ($si -and $si.Display) { [string]$si.Display } elseif ($si -and $si.Label) { [string]$si.Label } else { $noTrace }
+            if (-not $unkGroups.ContainsKey($src)) {
+                $unkGroups[$src] = [System.Collections.Generic.List[object]]::new()
+            }
+            $unkGroups[$src].Add($mod)
+        }
+        $unkOrder = @($unkGroups.Keys | Where-Object { $_ -ne $noTrace } | Sort-Object)
+        if ($unkGroups.ContainsKey($noTrace)) { $unkOrder += $noTrace }
+        foreach ($src in $unkOrder) {
+            $grp = $unkGroups[$src]
+            $null = $lines.Add("  [Source: $src — $($grp.Count)]")
+            foreach ($mod in $grp) {
+                $null = $lines.Add("  ? $(Get-FullDisplay -Path $mod.FilePath -Name $mod.FileName)")
+                foreach ($extra in (Get-ExtraPaths -Path $mod.FilePath)) { $null = $lines.Add("    ↳ $(Get-FullDisplayForPath -Path $extra)") }
+            }
+            $null = $lines.Add('')
         }
     }
     if ($blacklistedMods.Count -gt 0) {
@@ -5097,9 +5132,15 @@ try {
     }
 
     $resultsDir  = if ($env:SystemDrive) { $env:SystemDrive + '\ss' } else { 'C:\ss' }
-    $resultsFile = Join-Path $resultsDir 'MeowModResults.txt'
     if (-not (Test-Path -LiteralPath $resultsDir -PathType Container)) {
         New-Item -ItemType Directory -Force -Path $resultsDir -ErrorAction Stop | Out-Null
+    }
+    $ts = (Get-Date).ToString('yyyy-MM-dd_HH-mm-ss')
+    $resultsFile = Join-Path $resultsDir "MeowModResults_$ts.txt"
+    $suffix = 2
+    while (Test-Path -LiteralPath $resultsFile) {
+        $resultsFile = Join-Path $resultsDir "MeowModResults_${ts}_$suffix.txt"
+        $suffix++
     }
     [System.IO.File]::WriteAllLines($resultsFile, $lines)
     Write-Host "📝 Results saved to: $resultsFile" -ForegroundColor DarkGray

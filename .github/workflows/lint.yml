@@ -18,6 +18,18 @@ jobs:
       - name: Check Bash Syntax
         run: bash -n MeowModAnalyzer.sh
 
+      - name: Check Embedded Python Syntax
+        run: |
+          python3 -c '
+          src = open("MeowModAnalyzer.sh", encoding="utf-8").read()
+          marker = "MEOW_PYTHON_ENGINE"
+          start = src.index(marker)
+          start = src.index("\n", start) + 1
+          end = src.index("\n" + marker, start)
+          compile(src[start:end], "MeowModAnalyzer.sh(embedded_python)", "exec")
+          print("OK: embedded Python syntax valid")
+          '
+
       - name: Run ShellCheck
         uses: ludeeus/action-shellcheck@2.0.0
         with:
@@ -30,6 +42,32 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+
+      - name: Check PowerShell 5.1 Syntax
+        shell: powershell
+        run: |
+          Write-Host "PowerShell version: $($PSVersionTable.PSVersion)"
+          if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) {
+              Write-Error "Expected Windows PowerShell 5.1, got $($PSVersionTable.PSVersion)"
+              exit 1
+          }
+          $files = Get-ChildItem -Path . -Filter '*.ps1' -Recurse
+          $failed = $false
+          foreach ($f in $files) {
+              $tokens = $null
+              $errors = $null
+              [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errors)
+              if ($errors -and $errors.Count -gt 0) {
+                  Write-Host "::error file=$($f.Name)::PowerShell 5.1 parse errors in $($f.FullName):"
+                  foreach ($e in $errors) {
+                      Write-Host "  Line $($e.Extent.StartLineNumber): $($e.Message)"
+                  }
+                  $failed = $true
+              } else {
+                  Write-Host "OK (PS 5.1): $($f.Name)"
+              }
+          }
+          if ($failed) { exit 1 }
 
       - name: Run PSScriptAnalyzer
         shell: pwsh

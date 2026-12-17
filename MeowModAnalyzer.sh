@@ -4093,20 +4093,34 @@ def write_chance_card(mod: Dict[str, Any]) -> None:
 
 
 def write_unknown_boxes(mods: List[Dict[str, Any]], sources: Dict[str, Dict[str, Any]], show_path: bool = False) -> None:
+    no_trace = "? (no download trace)"
+    groups: Dict[str, List[Dict[str, Any]]] = {}
     for mod in mods:
-        name = os.path.basename(mod["FileName"]) if show_path else mod["FileName"]
-        if len(name) > 50:
-            name = name[:47] + "..."
         si = sources.get(mod["FileName"])
-        source_text = f"→ Source: {si['Display']}" if si else "→ Source: ? (no download trace)"
-        if len(source_text) > 58:
-            source_text = source_text[:55] + "..."
-        top_line = "  ╔═ ? " + name + " " + ("═" * max(1, 60 - len(name))) + "╗"
-        bot_line = "  ╚═ " + source_text + " " + ("═" * max(1, 62 - len(source_text))) + "╝"
+        src = (si.get("Display") or si.get("Label")) if si else None
+        key = src if src else no_trace
+        groups.setdefault(key, []).append(mod)
+
+    ordered_keys = sorted((k for k in groups if k != no_trace), key=lambda s: s.lower())
+    if no_trace in groups:
+        ordered_keys.append(no_trace)
+
+    for src in ordered_keys:
+        grp = groups[src]
+        header = f"Source: {src} ({len(grp)})"
+        if len(header) > 58:
+            header = header[:55] + "..."
+        top_line = "  ╔═ " + header + " " + ("═" * max(1, 62 - len(header))) + "╗"
+        bot_line = "  ╚" + ("═" * 65) + "╝"
         write_host(top_line, "Yellow")
+        for mod in grp:
+            name = os.path.basename(mod["FileName"]) if show_path else mod["FileName"]
+            write_host("  ║ ", "Yellow", no_newline=True)
+            write_host("? ", "Yellow", no_newline=True)
+            write_host(format_safe(name), "White")
+            if show_path:
+                write_wrapped(mod["FileName"], indent=6, color="DarkGray")
         write_host(bot_line, "Yellow")
-        if show_path:
-            write_wrapped(mod["FileName"], indent=5, color="DarkGray")
         write_host("")
 
 
@@ -4313,7 +4327,7 @@ def _run_main(state: ScanState) -> int:
             wait_any_key()
             return 1
 
-    default_threads = 1 if state.scan_mode == "custom" else 4
+    default_threads = 12 if state.scan_mode == "system" else (6 if state.scan_mode == "launchers" else 1)
     try:
         thread_input = input(f"Threads for scan passes 2-4 (1-64, default {default_threads}): ").strip()
     except EOFError:
@@ -4522,10 +4536,6 @@ def _run_main(state: ScanState) -> int:
             unknown_mods.append({"FileName": rel, "FilePath": full})
 
     # Passes 2, 3, 4
-    write_host(f"🔬 Pass 2 — Deep-scanning all {total_files} {mod_word} (incl. every nested archive)...", "Cyan")
-    write_host(f"🛡️  Pass 3 — Bypass/injection scan on all {total_files} {mod_word}...", "Magenta")
-    write_host(f"🔎 Pass 4 — Obfuscation analysis on all {total_files} {mod_word}...", "DarkCyan")
-
     scan_items = [
         {
             "Path": j["FullName"],
@@ -4535,6 +4545,13 @@ def _run_main(state: ScanState) -> int:
         }
         for j in jar_files if j["FullName"] not in trusted_files
     ]
+    scan_count = len(scan_items)
+    scan_word = "mod" if scan_count == 1 else "mods"
+    skipped_trusted = total_files - scan_count
+    skip_note = f" ({skipped_trusted} trusted skipped)" if skipped_trusted > 0 else ""
+    write_host(f"🔬 Pass 2 — Deep-scanning {scan_count} {scan_word}{skip_note} (incl. every nested archive)...", "Cyan")
+    write_host(f"🛡️  Pass 3 — Bypass/injection scan on {scan_count} {scan_word}...", "Magenta")
+    write_host(f"🔎 Pass 4 — Obfuscation analysis on {scan_count} {scan_word}...", "DarkCyan")
     scan_results = invoke_scan_parallel(scan_items, state.thread_count)
 
     for ri, item in enumerate(scan_items):
@@ -4837,13 +4854,24 @@ def _run_main(state: ScanState) -> int:
 
         if unknown_mods:
             lines.extend(["", "UNKNOWN MODS"])
+            no_trace = "? (no download trace)"
+            unk_groups: Dict[str, List[Dict[str, Any]]] = {}
             for mod in unknown_mods:
-                lines.append(f"? {state.get_full_display(mod.get('FilePath'), mod['FileName'])}")
-                for ex in state.get_extra_paths(mod.get("FilePath")):
-                    lines.append(f"  ↳ {state.get_full_display_for_path(ex)}")
                 si = sources.get(mod["FileName"])
-                src = (si.get("Label") or si.get("Display")) if si else "?"
-                lines.append(f"  Source: {src}")
+                src = (si.get("Display") or si.get("Label")) if si else None
+                key = src if src else no_trace
+                unk_groups.setdefault(key, []).append(mod)
+            unk_order = sorted((k for k in unk_groups if k != no_trace), key=lambda s: s.lower())
+            if no_trace in unk_groups:
+                unk_order.append(no_trace)
+            for src in unk_order:
+                grp = unk_groups[src]
+                lines.append(f"  [Source: {src} — {len(grp)}]")
+                for mod in grp:
+                    lines.append(f"  ? {state.get_full_display(mod.get('FilePath'), mod['FileName'])}")
+                    for ex in state.get_extra_paths(mod.get("FilePath")):
+                        lines.append(f"    ↳ {state.get_full_display_for_path(ex)}")
+                lines.append("")
 
         if blacklisted_mods:
             lines.extend(["", "BLACKLISTED MODS"])
@@ -4901,8 +4929,13 @@ def _run_main(state: ScanState) -> int:
                     lines.append(f"  {fl}")
 
         results_dir = os.path.join(os.path.expanduser("~"), "ss")
-        results_file = os.path.join(results_dir, "MeowModResults.txt")
         os.makedirs(results_dir, exist_ok=True)
+        ts = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        results_file = os.path.join(results_dir, f"MeowModResults_{ts}.txt")
+        suffix = 2
+        while os.path.exists(results_file):
+            results_file = os.path.join(results_dir, f"MeowModResults_{ts}_{suffix}.txt")
+            suffix += 1
         with open(results_file, "w", encoding="utf-8") as fp:
             fp.write("\n".join(lines) + "\n")
         write_host(f"📝 Results saved to: {results_file}", "DarkGray")

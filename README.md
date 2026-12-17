@@ -10,11 +10,11 @@ powershell -ExecutionPolicy Bypass -Command "Invoke-Expression (Invoke-RestMetho
 ```
 ### macOS/Linux (bash/zsh)
 ```bash
-bash <(curl -s https://raw.githubusercontent.com/bleedaemon/MeowModAnalyzer/main/MeowModAnalyzer.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/bleedaemon/MeowModAnalyzer/main/MeowModAnalyzer.sh)
 ```
 ### macOS/Linux (fish)
-```bash
-bash <(curl -s https://raw.githubusercontent.com/bleedaemon/MeowModAnalyzer/main/MeowModAnalyzer.sh | psub)
+```fish
+bash (curl -fsSL https://raw.githubusercontent.com/bleedaemon/MeowModAnalyzer/main/MeowModAnalyzer.sh | psub)
 ```
 
 ## Usage
