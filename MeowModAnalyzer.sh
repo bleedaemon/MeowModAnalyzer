@@ -1449,7 +1449,10 @@ def invoke_full_scan_worker(item: Dict[str, Any]) -> Dict[str, Any]:
                 bypass = get_bypass_flags(tree, stats, file_path)
             if not skip_obf:
                 obf = get_obf_flags(stats)
-            return {"Name": item["Name"], "Mod": mod, "Bypass": bypass, "Obf": obf, "Failed": False}
+            return {
+                "Name": item["Name"], "Mod": mod, "Bypass": bypass, "Obf": obf,
+                "ModIds": list(stats.mod_ids), "EntryPaths": list(tree.paths[:2000]), "Failed": False,
+            }
         finally:
             tree.close()
     except Exception as exc:
@@ -2032,7 +2035,16 @@ _SKIP_PATH_RE1 = re.compile(r"(^|[/\\])\.fabric[/\\]processedmods([/\\]|$)", re.
 _SKIP_PATH_RE2 = re.compile(r"[/\\](libraries|versions|runtime|jre|jdk|\.gradle|\.m2|loom-cache)[/\\]", re.IGNORECASE)
 
 
+CUSTOM_VISUALS_PATH_RE = re.compile(
+    r"(pulse[\s._-]?visuals?|fly[\s._-]?visuals?|fly[\s._-]?launcher|nova[\s._-]?visuals?|"
+    r"topka[\s._-]?visuals?|soup[\s._-]?visuals?|enough[\s._-]?visuals?)",
+    re.IGNORECASE,
+)
+
+
 def test_skip_jar_path(path: str) -> bool:
+    if CUSTOM_VISUALS_PATH_RE.search(path):
+        return False
     if _SKIP_PATH_RE1.search(path) or _SKIP_PATH_RE2.search(path):
         return True
     name = os.path.basename(path).lower()
@@ -2056,9 +2068,11 @@ def collect_mods_dir_jars(state: ScanState, directory: str, recurse: bool = Fals
         return
     if recurse:
         for root, dirs, files in os.walk(directory, followlinks=False):
+            in_visuals_dir = bool(CUSTOM_VISUALS_PATH_RE.search(root))
             dirs[:] = [
                 d for d in dirs
-                if d.lower() not in SKIP_DIR_NAMES_LOWER and not os.path.islink(os.path.join(root, d))
+                if (d.lower() not in SKIP_DIR_NAMES_LOWER or in_visuals_dir)
+                and not os.path.islink(os.path.join(root, d))
             ]
             for f in files:
                 if test_jar_candidate(f):
@@ -2336,9 +2350,10 @@ def add_system_jars(state: ScanState) -> None:
     for root in roots:
         write_host(f"   searching: {root}", "Gray")
         for cur, dirs, files in os.walk(root, followlinks=False):
+            in_visuals_dir = bool(CUSTOM_VISUALS_PATH_RE.search(cur))
             dirs[:] = [
                 d for d in dirs
-                if d.lower() not in SKIP_DIR_NAMES_LOWER
+                if (d.lower() not in SKIP_DIR_NAMES_LOWER or in_visuals_dir)
                 and os.path.join(cur, d) not in system_paths
                 and (not state.archive_temp or os.path.join(cur, d) != state.archive_temp)
                 and not os.path.islink(os.path.join(cur, d))
@@ -2404,6 +2419,29 @@ def get_file_hash(path: str, algo: str = "sha1") -> Optional[str]:
                     break
                 h.update(chunk)
         return h.hexdigest().lower()
+    except Exception:
+        return None
+
+
+def get_file_hashes(path: str) -> Optional[Dict[str, Any]]:
+    """Compute SHA-1, SHA-512, and exact byte size in a single file read pass."""
+    try:
+        h1 = hashlib.sha1()
+        h512 = hashlib.sha512()
+        total = 0
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(1 << 20)
+                if not chunk:
+                    break
+                total += len(chunk)
+                h1.update(chunk)
+                h512.update(chunk)
+        return {
+            "sha1": h1.hexdigest().lower(),
+            "sha512": h512.hexdigest().lower(),
+            "size": total,
+        }
     except Exception:
         return None
 
@@ -2800,6 +2838,10 @@ SOURCE_SITES = {
     "198macros.com": "198Macros",
     "dqrkis.xyz": "Dqrkis",
     "baulooprac.xyz": "BauloopRac",
+    "pulsevisuals.pro": "PulseVisuals",
+    "flyvisuals.net": "FlyVisuals",
+    "flylauncher.net": "FlyLauncher",
+    "novavisuals.pro": "NovaVisuals",
 }
 
 
@@ -3160,10 +3202,11 @@ def test_whitelisted_hash(path: str, sha1: Optional[str]) -> bool:
     return h256 == WHITELISTED_JARS[sha1.lower()]
 
 
-def test_published_file(path: str, mr: Optional[Dict[str, Any]]) -> Optional[bool]:
+def test_published_file(path: str, mr: Optional[Dict[str, Any]],
+                        sha512: Optional[str] = None) -> Optional[bool]:
     if not mr or not mr.get("Sha512"):
         return None
-    h512 = get_file_hash(path, "sha512")
+    h512 = sha512 if sha512 else get_file_hash(path, "sha512")
     if h512 is None:
         return None
     return h512 in mr["Sha512"]
@@ -3207,7 +3250,8 @@ def new_megabase_info(mb: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def resolve_jar_trust(path: str, sha1: Optional[str], mr: Optional[Dict[str, Any]],
-                      mb: Optional[Dict[str, Any]], trusted_project_ids: Set[str]) -> Dict[str, Any]:
+                      mb: Optional[Dict[str, Any]], trusted_project_ids: Set[str],
+                      sha512: Optional[str] = None) -> Dict[str, Any]:
     leaf = os.path.splitext(os.path.basename(path))[0]
     res: Dict[str, Any] = {
         "Class": "Unknown",
@@ -3237,7 +3281,7 @@ def resolve_jar_trust(path: str, sha1: Optional[str], mr: Optional[Dict[str, Any
         if mr.get("Downloads") is not None:
             res["Downloads"] = int(mr["Downloads"])
 
-        pub = test_published_file(path, mr)
+        pub = test_published_file(path, mr, sha512=sha512)
         if pub is False:
             res["Class"] = "Unknown"
             res["Info"] = None
@@ -3331,6 +3375,9 @@ def get_text_hits(text: str) -> List[str]:
     for i, ndl in enumerate(FOLD_NEEDLES):
         if ndl in folded:
             hits.add(FOLD_ORIGINALS[i])
+    m_vis = CUSTOM_VISUALS_PATH_RE.search(text)
+    if m_vis:
+        hits.add(f"Visuals client: {m_vis.group(1)}")
     return sorted(hits)
 
 
@@ -3529,15 +3576,131 @@ def invoke_handle_scan(targets: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
+BLACKLISTED_MOD_RULES: List[Tuple[str, Tuple[str, ...]]] = [
+    ("Tweakeroo", ("tweakeroo",)),
+    ("TweakerMore", ("tweakermore",)),
+    ("Item Scroller", ("item-scroller", "itemscroller")),
+    ("Mouse Tweaks", ("mouse-tweaks", "mousetweaks")),
+    ("InvMove", ("invmove", "inv-move")),
+    ("ItemSwapper", ("itemswapper", "item-swapper")),
+    ("AutoSwitch", ("autoswitch", "auto-switch")),
+    ("BetterPvP", ("better-pvp", "betterpvp", "xaerobetterpvp", "xaeros-better-pvp")),
+    ("ClickCrystals", ("clickcrystals", "click-crystals")),
+    ("Tweaks", (
+        "inventory-tweaks", "inventorytweaks", "inventorytweak",
+        "inventory-control-tweaks", "inventory-profiles-next",
+        "client-tweaks", "clienttweaks", "tweakmyclient", "pvp-tweaks", "pvptweaks",
+    )),
+    ("Ping Equalizer", ("ping-equalizer", "pingequalizer", "ravenclaws-ping-equalizer", "pwxtsf2r")),
+    ("SnapTap", ("snaptap", "snap-tap", "snaptapmod", "snappytappy")),
+    ("AutoAttack", ("auto-attack", "autoattack")),
+    ("AutoClicker", ("auto-clicker", "autoclicker", "r8axuw4u")),
+    ("Soup Visuals", ("soup-visual", "soup-visuals", "soupvisual", "soupvisuals", "soupapi", "soup-api", "qfosdn7t")),
+    ("Enough Visuals", ("enough-visuals", "enoughvisuals", "5otnefmh")),
+    ("PulseVisuals", ("pulsevisuals", "pulse-visuals", "pulsevisual")),
+    ("FlyVisuals", ("flyvisuals", "fly-visuals", "flylauncher", "fly-launcher")),
+    ("NovaVisuals", ("novavisuals", "nova-visuals")),
+    ("TopkaVisuals", ("topkavisuals", "topka-visuals")),
+    ("Visuals Client", (
+        "nightvisuals", "catvisuals", "deltavisuals", "vortexvisuals", "zovvisuals",
+        "rockstarvisuals", "nursultanvisuals", "celestialvisuals", "wexsidevisuals", "richvisuals",
+    )),
+]
+VISUALS_SAFE_EXCLUSIONS = (
+    "visual-workbench", "visualworkbench", "visual-overhaul",
+    "visualoverhaul", "vibrant-visuals", "slugs-vibrant-visuals",
+)
+
+
+def get_blacklist_reasons(
+    file_path: Optional[str] = None,
+    slug: Optional[str] = None,
+    mod_name: Optional[str] = None,
+    project_id: Optional[str] = None,
+    mod_ids: Optional[List[str]] = None,
+    entry_paths: Optional[List[str]] = None,
+) -> List[str]:
+    reasons: List[str] = []
+    seen: Set[str] = set()
+
+    def add_reason(r: str) -> None:
+        key = r.lower()
+        if r and key not in seen:
+            seen.add(key)
+            reasons.append(r)
+
+    id_tokens: List[str] = []
+    for v in (slug, project_id):
+        if v:
+            id_tokens.append(str(v).lower())
+    for mid in (mod_ids or []):
+        if mid:
+            id_tokens.append(str(mid).lower())
+
+    name_tokens: List[str] = []
+    if mod_name:
+        name_tokens.append(str(mod_name).lower())
+    if file_path:
+        name_tokens.append(os.path.basename(file_path).lower())
+        name_tokens.append(file_path.lower())
+
+    for rule_name, keys in BLACKLISTED_MOD_RULES:
+        matched = False
+        for k in keys:
+            k_flat = k.replace("-", "")
+            for t in id_tokens:
+                t_flat = re.sub(r"[^a-z0-9]", "", t)
+                if t == k or t_flat == k_flat:
+                    add_reason(f"{rule_name} — restricted mod (matched id/slug: {t})")
+                    matched = True
+                    break
+            if matched:
+                break
+            for nt in name_tokens:
+                nt_flat = re.sub(r"[^a-z0-9]", "", nt)
+                if k_flat in nt_flat:
+                    add_reason(f"{rule_name} — restricted mod/client (matched: {k})")
+                    matched = True
+                    break
+            if matched:
+                break
+            if entry_paths and len(k_flat) >= 6:
+                for ep in entry_paths:
+                    ep_low = ep.lower()
+                    if k_flat in ep_low or k in ep_low:
+                        add_reason(f"{rule_name} — restricted mod/client detected inside JAR ({ep})")
+                        matched = True
+                        break
+            if matched:
+                break
+
+    all_check = [v for v in ([slug, mod_name] + list(mod_ids or []) + ([os.path.basename(file_path)] if file_path else [])) if v]
+    is_safe_visual = any(
+        ex in re.sub(r"[^a-z0-9\-]", "", str(v).lower())
+        for v in all_check for ex in VISUALS_SAFE_EXCLUSIONS
+    )
+    if not is_safe_visual:
+        for v in all_check:
+            if re.search(r"visuals\b", str(v), re.IGNORECASE):
+                add_reason(f"Visuals mod/client — PvP visuals mods are restricted on most servers (matched: {v})")
+                break
+    if file_path:
+        m_cv = CUSTOM_VISUALS_PATH_RE.search(file_path)
+        if m_cv:
+            add_reason(f"Custom visuals launcher dependency — detected path marker '{m_cv.group(1)}'")
+
+    return reasons
+
+
 def new_jar_result_set() -> Dict[str, Any]:
     return {
-        "Verified": [], "Unknown": [], "Chance": [], "Susp": [],
+        "Verified": [], "Blacklisted": [], "Unknown": [], "Chance": [], "Susp": [],
         "Bypass": [], "Obf": [], "Failed": [], "Sources": {},
     }
 
 
 def get_jar_result_issues(r: Dict[str, Any]) -> int:
-    return len(r["Susp"]) + len(r["Bypass"]) + len(r["Obf"]) + len(r["Failed"])
+    return len(r["Blacklisted"]) + len(r["Susp"]) + len(r["Bypass"]) + len(r["Obf"]) + len(r["Failed"])
 
 
 def get_jar_info_count(r: Dict[str, Any]) -> int:
@@ -3552,10 +3715,13 @@ def invoke_jar_pipeline(paths: List[str], threads: int, trusted_project_ids: Set
         return res_set
 
     hashes: Dict[str, Optional[str]] = {}
+    sha512s: Dict[str, Optional[str]] = {}
     for idx, full in enumerate(files, 1):
         sp = SPINNER_FRAMES[idx % len(SPINNER_FRAMES)]
         write_host(f"\r[{sp}] Hashing: {idx}/{len(files)}", "Yellow", no_newline=True)
-        hashes[full] = get_file_hash(full, "sha1")
+        fh = get_file_hashes(full)
+        hashes[full] = fh["sha1"] if fh else None
+        sha512s[full] = fh["sha512"] if fh else None
     write_host("\r" + (" " * 100) + "\r", no_newline=True)
 
     mr_map = get_modrinth_bulk([h for h in hashes.values() if h])
@@ -3572,20 +3738,32 @@ def invoke_jar_pipeline(paths: List[str], threads: int, trusted_project_ids: Set
     skip_deep: Set[str] = set()
     skip_obf: Set[str] = set()
     extra: Dict[str, List[str]] = {}
+    bl_set: Set[str] = set()
 
     for full in files:
         h = hashes[full]
         mr = mr_map.get(h) if h else None
-        d = resolve_jar_trust(full, h, mr, mega_by_path.get(full), trusted_project_ids)
+        d = resolve_jar_trust(full, h, mr, mega_by_path.get(full), trusted_project_ids, sha512=sha512s.get(full))
         entry = {
             "ModName": d["ModName"], "FileName": full, "FilePath": full,
             "Info": d["Info"], "AutoWhitelist": d["Auto"], "Note": d["Note"],
         }
         if d["ExtraFlags"]:
             extra[full] = list(d["ExtraFlags"])
+        bl_reasons = get_blacklist_reasons(
+            file_path=full, slug=d["Slug"], mod_name=d["ModName"],
+            project_id=str(mr["Id"]) if mr and mr.get("Id") else None,
+        )
+        if bl_reasons:
+            bl_set.add(full)
+            res_set["Blacklisted"].append({
+                "ModName": d["ModName"], "FileName": full, "FilePath": full,
+                "Flags": bl_reasons, "Info": d["Info"],
+            })
         if d["Class"] == "Trusted":
             trusted.add(full)
-            res_set["Verified"].append(entry)
+            if full not in bl_set:
+                res_set["Verified"].append(entry)
         elif d["Class"] == "Chance":
             res_set["Chance"].append({
                 "ModName": d["ModName"], "Slug": d["Slug"], "Downloads": d["Downloads"],
@@ -3596,7 +3774,8 @@ def invoke_jar_pipeline(paths: List[str], threads: int, trusted_project_ids: Set
                 skip_deep.add(full)
             if d["SkipObf"]:
                 skip_obf.add(full)
-            res_set["Verified"].append(entry)
+            if full not in bl_set:
+                res_set["Verified"].append(entry)
         else:
             res_set["Unknown"].append({"FileName": full, "FilePath": full})
 
@@ -3642,6 +3821,17 @@ def invoke_jar_pipeline(paths: List[str], threads: int, trusted_project_ids: Set
         if of and not flagged:
             res_set["Obf"].append({"FileName": name, "FilePath": name, "Flags": of})
             flagged = True
+        if name not in bl_set:
+            bl_int = get_blacklist_reasons(
+                file_path=name, mod_ids=r.get("ModIds") or [], entry_paths=r.get("EntryPaths") or [],
+            )
+            if bl_int:
+                bl_set.add(name)
+                res_set["Blacklisted"].append({
+                    "ModName": os.path.splitext(os.path.basename(name))[0],
+                    "FileName": name, "FilePath": name, "Flags": bl_int, "Info": None,
+                })
+                flagged = True
         if flagged:
             res_set["Verified"] = [v for v in res_set["Verified"] if v["FileName"] != name]
 
@@ -3858,6 +4048,16 @@ def write_suspicious_card(mod: Dict[str, Any]) -> None:
     write_divider()
 
 
+def write_blacklisted_card(mod: Dict[str, Any]) -> None:
+    write_card_header("BLACKLISTED", mod["FileName"], "DarkYellow")
+    if mod.get("ModName"):
+        write_info_row("Mod", str(mod["ModName"]), "White")
+    info = mod.get("Info")
+    if info and info.get("Url"):
+        write_info_row("Link", str(info["Url"]), "DarkGray")
+    write_flag_list(mod["Flags"], "Yellow")
+
+
 def write_injection_card(mod: Dict[str, Any]) -> None:
     write_card_header("INJECTION", mod["FileName"], "DarkMagenta")
     write_flag_list(mod["Flags"], "Magenta")
@@ -3948,6 +4148,10 @@ def write_jar_result_sections(r: Dict[str, Any], prefix: str, info_for_clean: bo
     if other_unknown:
         write_section_header(f"{prefix} — UNKNOWN", len(other_unknown), "Yellow", "Yellow")
         write_unknown_boxes(other_unknown, r["Sources"], show_path=True)
+    if r.get("Blacklisted"):
+        write_section_header(f"{prefix} — BLACKLISTED", len(r["Blacklisted"]), "Yellow", "Yellow")
+        for mod in r["Blacklisted"]:
+            write_blacklisted_card(mod)
     if r["Susp"]:
         write_section_header(f"{prefix} — SUSPICIOUS", len(r["Susp"]), "Red", "Red")
         for mod in r["Susp"]:
@@ -4195,6 +4399,8 @@ def _run_main(state: ScanState) -> int:
     # Pass 1 — Hashing + Modrinth + Megabase
     write_host("🔍 Pass 1 — Hash verification (Modrinth + Megabase)...", "Cyan")
     hashes: Dict[str, Optional[str]] = {}
+    sha512s: Dict[str, Optional[str]] = {}
+    dedup_keys: Dict[str, Optional[str]] = {}
     for idx, jar in enumerate(jar_files, 1):
         sp = SPINNER_FRAMES[idx % len(SPINNER_FRAMES)]
         show_name = (
@@ -4202,32 +4408,35 @@ def _run_main(state: ScanState) -> int:
             if state.scan_mode in ("system", "launchers") else jar["Name"]
         )
         write_status_line(f"[{sp}] Hashing: {idx}/{total_files} - {show_name}", "Yellow")
-        hashes[jar["FullName"]] = get_file_hash(jar["FullName"], "sha1")
+        fh = get_file_hashes(jar["FullName"])
+        hashes[jar["FullName"]] = fh["sha1"] if fh else None
+        sha512s[jar["FullName"]] = fh["sha512"] if fh else None
+        dedup_keys[jar["FullName"]] = f"{fh['size']}:{fh['sha512']}" if fh else None
     clear_status_line()
 
-    # Dedupe only for system / launcher scans
+    # Dedupe only for system / launcher scans (keyed by exact byte size + SHA-512 to prevent SHA-1 collisions)
     if state.scan_mode in ("system", "launchers"):
         kept: List[Dict[str, str]] = []
         for jar in jar_files:
             full = jar["FullName"]
-            h = hashes.get(full)
-            if h:
-                if h in state.hash_primary:
-                    primary = state.hash_primary[h]
+            dk = dedup_keys.get(full)
+            if dk:
+                if dk in state.hash_primary:
+                    primary = state.hash_primary[dk]
                     if primary != full:
                         state.path_dupes.setdefault(primary, []).append(full)
                         state.duplicate_jars.add(full)
                         state.duplicate_count += 1
                         continue
                 else:
-                    state.hash_primary[h] = full
+                    state.hash_primary[dk] = full
             kept.append(jar)
         if state.duplicate_count > 0:
             jar_files = kept
             total_files = len(jar_files)
             mod_word = "mod" if total_files == 1 else "mods"
             dup_word = "duplicate" if state.duplicate_count == 1 else "duplicates"
-            write_host(f"   ↺ Merged {state.duplicate_count} {dup_word} with identical SHA-1", "DarkGray")
+            write_host(f"   ↺ Merged {state.duplicate_count} {dup_word} with identical SHA-512", "DarkGray")
 
     write_status_line("[⣾] Querying Modrinth (bulk)...", "Yellow")
     mr_map = get_modrinth_bulk([hashes[j["FullName"]] for j in jar_files if hashes.get(j["FullName"])])
@@ -4242,6 +4451,7 @@ def _run_main(state: ScanState) -> int:
     mega_by_path = {mega_items[i]["Path"]: mega_results[i] for i in range(len(mega_items))}
 
     verified_mods: List[Dict[str, Any]] = []
+    blacklisted_mods: List[Dict[str, Any]] = []
     unknown_mods: List[Dict[str, Any]] = []
     suspicious_mods: List[Dict[str, Any]] = []
     bypass_mods: List[Dict[str, Any]] = []
@@ -4254,6 +4464,8 @@ def _run_main(state: ScanState) -> int:
     high_dl_files: Set[str] = set()
     extra_flags: Dict[str, List[str]] = {}
     rel_by_path: Dict[str, str] = {}
+    blacklisted_paths: Set[str] = set()
+    info_by_path: Dict[str, Dict[str, Any]] = {}
 
     for jar in jar_files:
         full = jar["FullName"]
@@ -4266,9 +4478,21 @@ def _run_main(state: ScanState) -> int:
         rel_by_path[full] = rel
 
         mr = mr_map.get(h) if h else None
-        d = resolve_jar_trust(full, h, mr, mega_by_path.get(full), trusted_project_ids)
+        d = resolve_jar_trust(full, h, mr, mega_by_path.get(full), trusted_project_ids, sha512=sha512s.get(full))
         if d["ExtraFlags"]:
             extra_flags[full] = list(d["ExtraFlags"])
+        info_by_path[full] = {"ModName": d["ModName"], "Info": d["Info"]}
+
+        bl_reasons = get_blacklist_reasons(
+            file_path=full, slug=d["Slug"], mod_name=d["ModName"],
+            project_id=str(mr["Id"]) if mr and mr.get("Id") else None,
+        )
+        if bl_reasons:
+            blacklisted_paths.add(full)
+            blacklisted_mods.append({
+                "ModName": d["ModName"], "FileName": rel, "FilePath": full,
+                "Flags": bl_reasons, "Info": d["Info"],
+            })
 
         entry = {
             "ModName": d["ModName"],
@@ -4280,7 +4504,8 @@ def _run_main(state: ScanState) -> int:
         }
         if d["Class"] == "Trusted":
             trusted_files.add(full)
-            verified_mods.append(entry)
+            if full not in blacklisted_paths:
+                verified_mods.append(entry)
         elif d["Class"] == "Chance":
             chance_mods.append({
                 "ModName": d["ModName"], "Slug": d["Slug"], "Downloads": d["Downloads"],
@@ -4291,7 +4516,8 @@ def _run_main(state: ScanState) -> int:
                 whitelisted_files.add(full)
             if d["SkipObf"]:
                 high_dl_files.add(full)
-            verified_mods.append(entry)
+            if full not in blacklisted_paths:
+                verified_mods.append(entry)
         else:
             unknown_mods.append({"FileName": rel, "FilePath": full})
 
@@ -4346,6 +4572,19 @@ def _run_main(state: ScanState) -> int:
         if of and not flagged_now:
             obfuscated_mods.append({"FileName": rel, "FilePath": path, "Flags": of})
             flagged_now = True
+
+        if path not in blacklisted_paths:
+            bl_int = get_blacklist_reasons(
+                file_path=path, mod_ids=r.get("ModIds") or [], entry_paths=r.get("EntryPaths") or [],
+            )
+            if bl_int:
+                blacklisted_paths.add(path)
+                ib = info_by_path.get(path) or {}
+                blacklisted_mods.append({
+                    "ModName": ib.get("ModName") or os.path.splitext(os.path.basename(path))[0],
+                    "FileName": rel, "FilePath": path, "Flags": bl_int, "Info": ib.get("Info"),
+                })
+                flagged_now = True
 
         if flagged_now:
             verified_mods = [v for v in verified_mods if v["FilePath"] != path]
@@ -4456,6 +4695,11 @@ def _run_main(state: ScanState) -> int:
         write_section_header("UNKNOWN MODS", len(unknown_mods), "Yellow", "Yellow")
         write_unknown_boxes(unknown_mods, sources)
 
+    if blacklisted_mods:
+        write_section_header("BLACKLISTED MODS", len(blacklisted_mods), "Yellow", "Yellow")
+        for mod in blacklisted_mods:
+            write_blacklisted_card(mod)
+
     if suspicious_mods:
         write_section_header("SUSPICIOUS MODS", len(suspicious_mods), "Red", "Red")
         for mod in suspicious_mods:
@@ -4535,6 +4779,7 @@ def _run_main(state: ScanState) -> int:
     if state.duplicate_count > 0:
         write_summary_row("Duplicates merged", state.duplicate_count, "DarkGray", dim_zero=True)
     write_summary_row("Verified mods", len(verified_mods), "Green")
+    write_summary_row("Blacklisted mods", len(blacklisted_mods), "Yellow", dim_zero=True)
     write_summary_row("Modrinth chance", len(chance_mods), "Cyan", dim_zero=True)
     write_summary_row("Unknown mods", len(unknown_mods), "Yellow", dim_zero=True)
     write_summary_row("Suspicious mods", len(suspicious_mods), "Red", dim_zero=True)
@@ -4567,6 +4812,7 @@ def _run_main(state: ScanState) -> int:
             lines.append(f"Duplicates merged:   {state.duplicate_count}")
         lines.extend([
             f"Verified mods:       {len(verified_mods)}",
+            f"Blacklisted mods:    {len(blacklisted_mods)}",
             f"Modrinth chance:     {len(chance_mods)}",
             f"Unknown mods:        {len(unknown_mods)}",
             f"Suspicious mods:     {len(suspicious_mods)}",
@@ -4598,6 +4844,15 @@ def _run_main(state: ScanState) -> int:
                 si = sources.get(mod["FileName"])
                 src = (si.get("Label") or si.get("Display")) if si else "?"
                 lines.append(f"  Source: {src}")
+
+        if blacklisted_mods:
+            lines.extend(["", "BLACKLISTED MODS"])
+            for mod in blacklisted_mods:
+                lines.append(f"! {mod['ModName']} -> {state.get_full_display(mod.get('FilePath'), mod['FileName'])}")
+                for ex in state.get_extra_paths(mod.get("FilePath")):
+                    lines.append(f"  ↳ {state.get_full_display_for_path(ex)}")
+                for fl in mod.get("Flags") or []:
+                    lines.append(f"  {fl}")
 
         if suspicious_mods:
             lines.extend(["", "SUSPICIOUS MODS"])

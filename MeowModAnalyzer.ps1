@@ -1466,10 +1466,13 @@ function Test-JarCandidate {
     return ($Name -match '(?i)\.jar(?:\.[^.\\/]+)*$')
 }
 
+$script:CustomVisualsPathRegex = '(?i)(pulse[\s._-]?visuals?|fly[\s._-]?visuals?|fly[\s._-]?launcher|nova[\s._-]?visuals?|topka[\s._-]?visuals?|soup[\s._-]?visuals?|enough[\s._-]?visuals?)'
+
 function Test-SkipJarPath {
     param([string]$Path)
     $p = $Path -replace '/','\'
     $lp = $p.ToLowerInvariant()
+    if ($lp -match $script:CustomVisualsPathRegex) { return $false }
     if ($lp -match '(^|\\)\.fabric\\processedmods(\\|$)') { return $true }
     if ($lp -match '\\(libraries|versions|runtime|jre|jdk|\.gradle|\.m2|loom-cache)\\') { return $true }
 
@@ -1544,9 +1547,10 @@ function Get-ModsDirJars {
                 }
             } catch { }
             try {
+                $inVisualsDir = ($cur -match $script:CustomVisualsPathRegex)
                 foreach ($sub in [System.IO.Directory]::EnumerateDirectories($cur)) {
                     $subName = [System.IO.Path]::GetFileName($sub)
-                    if ($script:SkipDirNames -contains $subName) { continue }
+                    if (($script:SkipDirNames -contains $subName) -and -not $inVisualsDir) { continue }
                     try {
                         if (([System.IO.File]::GetAttributes($sub) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
                     } catch { continue }
@@ -1902,9 +1906,10 @@ function Add-SystemJars {
             } catch { }
 
             try {
+                $inVisualsDir = ($dir -match $script:CustomVisualsPathRegex)
                 foreach ($sub in [System.IO.Directory]::EnumerateDirectories($dir)) {
                     $subName = [System.IO.Path]::GetFileName($sub)
-                    if ($script:SkipDirNames -contains $subName) { continue }
+                    if (($script:SkipDirNames -contains $subName) -and -not $inVisualsDir) { continue }
                     if ($systemPaths -contains $sub) { continue }
                     if ($script:ArchiveTemp -and $sub -ieq $script:ArchiveTemp) { continue }
                     try {
@@ -2625,7 +2630,7 @@ function Invoke-FullScan {
             $bypass = @(Get-BypassFlags -Tree $tree -Stats $stats -FilePath $FilePath)
         }
         if (-not $SkipObf) { $obf = @(Get-ObfFlags -Stats $stats) }
-        return [PSCustomObject]@{ Mod = $mod; Bypass = $bypass; Obf = $obf }
+        return [PSCustomObject]@{ Mod = $mod; Bypass = $bypass; Obf = $obf; ModIds = @($stats.ModIds); EntryPaths = @($tree.Paths | Select-Object -First 2000) }
     } finally {
         $tree.Dispose()
     }
@@ -2853,7 +2858,7 @@ $scanWorker = {
         $foldOriginals  = $shared.FoldOriginals
 
         $r = Invoke-FullScan -FilePath $item.Path -SkipDeep ([bool]$item.SkipDeep) -SkipObf ([bool]$item.SkipObf)
-        [PSCustomObject]@{ Name = $item.Name; Mod = $r.Mod; Bypass = @($r.Bypass); Obf = @($r.Obf) }
+        [PSCustomObject]@{ Name = $item.Name; Mod = $r.Mod; Bypass = @($r.Bypass); Obf = @($r.Obf); ModIds = @($r.ModIds); EntryPaths = @($r.EntryPaths) }
     } catch {
         [PSCustomObject]@{ Name = $item.Name; Failed = $true; Error = $_.Exception.Message }
     }
@@ -2886,7 +2891,7 @@ function Invoke-ScanParallel {
             $results[$i] = [PSCustomObject]@{ Name = $Items[$i].Name; Failed = $true; Error = $msg }
             continue
         }
-        $results[$i] = [PSCustomObject]@{ Name = $Items[$i].Name; Mod = $r.Mod; Bypass = @($r.Bypass); Obf = @($r.Obf) }
+        $results[$i] = [PSCustomObject]@{ Name = $Items[$i].Name; Mod = $r.Mod; Bypass = @($r.Bypass); Obf = @($r.Obf); ModIds = @($r.ModIds); EntryPaths = @($r.EntryPaths) }
     }
     return ,$results
 }
@@ -2908,6 +2913,35 @@ function Get-FileSHA1 {
         $fs  = [System.IO.File]::OpenRead($Path)
         try { $bytes = $sha.ComputeHash($fs) } finally { $fs.Dispose(); $sha.Dispose() }
         return ([BitConverter]::ToString($bytes) -replace '-', '').ToLower()
+    } catch { return $null }
+}
+
+function Get-FileHashes {
+    param([string]$Path)
+    try {
+        $sha1   = [System.Security.Cryptography.SHA1]::Create()
+        $sha512 = [System.Security.Cryptography.SHA512]::Create()
+        $fs     = [System.IO.File]::OpenRead($Path)
+        try {
+            $buf = New-Object byte[] 1048576
+            [int64]$total = 0
+            while (($read = $fs.Read($buf, 0, $buf.Length)) -gt 0) {
+                $total += $read
+                [void]$sha1.TransformBlock($buf, 0, $read, $null, 0)
+                [void]$sha512.TransformBlock($buf, 0, $read, $null, 0)
+            }
+            [void]$sha1.TransformFinalBlock($buf, 0, 0)
+            [void]$sha512.TransformFinalBlock($buf, 0, 0)
+            return @{
+                Sha1   = ([BitConverter]::ToString($sha1.Hash) -replace '-', '').ToLower()
+                Sha512 = ([BitConverter]::ToString($sha512.Hash) -replace '-', '').ToLower()
+                Size   = $total
+            }
+        } finally {
+            $fs.Dispose()
+            $sha1.Dispose()
+            $sha512.Dispose()
+        }
     } catch { return $null }
 }
 
@@ -2970,6 +3004,10 @@ $SourceSites = @{
     "198macros.com"           = "198Macros"
     "dqrkis.xyz"              = "Dqrkis"
     "baulooprac.xyz"          = "BauloopRac"
+    "pulsevisuals.pro"        = "PulseVisuals"
+    "flyvisuals.net"          = "FlyVisuals"
+    "flylauncher.net"         = "FlyLauncher"
+    "novavisuals.pro"         = "NovaVisuals"
 }
 
 function Get-SiteLabel {
@@ -3439,6 +3477,7 @@ function Get-TextHits {
     foreach ($s in $cheatAscii) { if ($Text.Contains($s)) { [void]$hits.Add($s) } }
     foreach ($s in $cheatWide)  { if ($Text.Contains($s)) { [void]$hits.Add($s) } }
     for ($fi = 0; $fi -lt $foldNeedles.Length; $fi++) { if ($folded.Contains($foldNeedles[$fi])) { [void]$hits.Add($foldOriginals[$fi]) } }
+    if ($Text -match $script:CustomVisualsPathRegex) { [void]$hits.Add("Visuals client: $($matches[1])") }
     return @($hits | Sort-Object)
 }
 
@@ -3731,8 +3770,9 @@ function New-MegabaseInfo {
 
 # $true = file matches the published SHA-512, $false = SHA-1 matches but SHA-512 does not (forgery), $null = could not compare
 function Test-PublishedFile {
-    param([string]$Path, $Mr)
+    param([string]$Path, $Mr, [string]$Sha512 = $null)
     if (-not $Mr -or -not $Mr.Sha512 -or @($Mr.Sha512).Count -eq 0) { return $null }
+    if ($Sha512) { return (@($Mr.Sha512) -contains $Sha512) }
     try {
         $sha = [System.Security.Cryptography.SHA512]::Create()
         $fs  = [System.IO.File]::OpenRead($Path)
@@ -3744,7 +3784,7 @@ function Test-PublishedFile {
 
 # Decides how a jar is treated: Trusted (no scan) / Verified / Chance / Unknown
 function Resolve-JarTrust {
-    param([string]$Path, [string]$Sha1, $Mr, $Mb)
+    param([string]$Path, [string]$Sha1, $Mr, $Mb, [string]$Sha512 = $null)
 
     $leaf = [System.IO.Path]::GetFileNameWithoutExtension($Path)
     $res = [PSCustomObject]@{
@@ -3766,7 +3806,7 @@ function Resolve-JarTrust {
         $res.ModName = $Mr.Name; $res.Slug = $Mr.Slug; $res.Info = $Mr.Info
         if ($null -ne $Mr.Downloads) { $res.Downloads = [int64]$Mr.Downloads }
 
-        $pub = Test-PublishedFile -Path $Path -Mr $Mr
+        $pub = Test-PublishedFile -Path $Path -Mr $Mr -Sha512 $Sha512
         if ($pub -eq $false) {
             $res.Class = 'Unknown'; $res.Info = $null; $res.ModName = $leaf
             $res.ExtraFlags = @("Hash mismatch — SHA-1 matches Modrinth project '$($Mr.Name)' but SHA-512 does not (forged / collision file)")
@@ -3873,22 +3913,141 @@ function Write-VerifiedLine {
     Write-Host ""
     Write-Divider
 }
+$script:BlacklistedModRules = @(
+    @{ Name = "Tweakeroo";         Keys = @("tweakeroo") }
+    @{ Name = "TweakerMore";       Keys = @("tweakermore") }
+    @{ Name = "Item Scroller";     Keys = @("item-scroller","itemscroller") }
+    @{ Name = "Mouse Tweaks";      Keys = @("mouse-tweaks","mousetweaks") }
+    @{ Name = "InvMove";           Keys = @("invmove","inv-move") }
+    @{ Name = "ItemSwapper";       Keys = @("itemswapper","item-swapper") }
+    @{ Name = "AutoSwitch";        Keys = @("autoswitch","auto-switch") }
+    @{ Name = "BetterPvP";         Keys = @("better-pvp","betterpvp","xaerobetterpvp","xaeros-better-pvp") }
+    @{ Name = "ClickCrystals";     Keys = @("clickcrystals","click-crystals") }
+    @{ Name = "Tweaks";            Keys = @("inventory-tweaks","inventorytweaks","inventorytweak","inventory-control-tweaks","inventory-profiles-next","client-tweaks","clienttweaks","tweakmyclient","pvp-tweaks","pvptweaks") }
+    @{ Name = "Ping Equalizer";    Keys = @("ping-equalizer","pingequalizer","ravenclaws-ping-equalizer","pwxtsf2r") }
+    @{ Name = "SnapTap";           Keys = @("snaptap","snap-tap","snaptapmod","snappytappy") }
+    @{ Name = "AutoAttack";        Keys = @("auto-attack","autoattack") }
+    @{ Name = "AutoClicker";       Keys = @("auto-clicker","autoclicker","r8axuw4u") }
+    @{ Name = "Soup Visuals";      Keys = @("soup-visual","soup-visuals","soupvisual","soupvisuals","soupapi","soup-api","qfosdn7t") }
+    @{ Name = "Enough Visuals";    Keys = @("enough-visuals","enoughvisuals","5otnefmh") }
+    @{ Name = "PulseVisuals";      Keys = @("pulsevisuals","pulse-visuals","pulsevisual") }
+    @{ Name = "FlyVisuals";        Keys = @("flyvisuals","fly-visuals","flylauncher","fly-launcher") }
+    @{ Name = "NovaVisuals";       Keys = @("novavisuals","nova-visuals") }
+    @{ Name = "TopkaVisuals";      Keys = @("topkavisuals","topka-visuals") }
+    @{ Name = "Visuals Client";    Keys = @("nightvisuals","catvisuals","deltavisuals","vortexvisuals","zovvisuals","rockstarvisuals","nursultanvisuals","celestialvisuals","wexsidevisuals","richvisuals") }
+)
+$script:VisualsSafeExclusions = @("visual-workbench","visualworkbench","visual-overhaul","visualoverhaul","vibrant-visuals","slugs-vibrant-visuals")
+
+function Get-BlacklistReasons {
+    param(
+        [string]$FilePath,
+        [string]$Slug,
+        [string]$ModName,
+        [string]$ProjectId,
+        [string[]]$ModIds,
+        [string[]]$EntryPaths
+    )
+    $reasons = [System.Collections.Generic.List[string]]::new()
+    $seen    = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+    $addReason = {
+        param([string]$r)
+        if ($r -and $seen.Add($r)) { $reasons.Add($r) }
+    }
+
+    $norm = {
+        param([string]$s)
+        if ([string]::IsNullOrEmpty($s)) { return '' }
+        return ($s.ToLowerInvariant() -replace '[^a-z0-9\-]', '')
+    }
+
+    $idTokens = [System.Collections.Generic.List[string]]::new()
+    foreach ($v in @($Slug, $ProjectId)) { if ($v) { $idTokens.Add($v.ToLowerInvariant()) } }
+    foreach ($mid in @($ModIds)) { if ($mid) { $idTokens.Add([string]$mid.ToLowerInvariant()) } }
+
+    $nameTokens = [System.Collections.Generic.List[string]]::new()
+    if ($ModName)  { $nameTokens.Add($ModName.ToLowerInvariant()) }
+    if ($FilePath) {
+        $nameTokens.Add([System.IO.Path]::GetFileName($FilePath).ToLowerInvariant())
+        $nameTokens.Add($FilePath.ToLowerInvariant())
+    }
+
+    # Exact / normalized matching against known restricted mods & visuals clients
+    foreach ($rule in $script:BlacklistedModRules) {
+        $matched = $false
+        foreach ($k in $rule.Keys) {
+            $kFlat = $k -replace '-', ''
+            foreach ($t in $idTokens) {
+                $tFlat = $t -replace '[^a-z0-9]', ''
+                if ($t -eq $k -or $tFlat -eq $kFlat) {
+                    & $addReason "$($rule.Name) — restricted mod (matched id/slug: $t)"
+                    $matched = $true; break
+                }
+            }
+            if ($matched) { break }
+            foreach ($nt in $nameTokens) {
+                $ntFlat = $nt -replace '[^a-z0-9]', ''
+                if ($ntFlat.Contains($kFlat)) {
+                    & $addReason "$($rule.Name) — restricted mod/client (matched: $k)"
+                    $matched = $true; break
+                }
+            }
+            if ($matched) { break }
+            if ($EntryPaths -and $EntryPaths.Count -gt 0 -and $kFlat.Length -ge 6) {
+                foreach ($ep in $EntryPaths) {
+                    $epLow = $ep.ToLowerInvariant()
+                    if ($epLow.Contains($kFlat) -or $epLow.Contains($k)) {
+                        & $addReason "$($rule.Name) — restricted mod/client detected inside JAR ($ep)"
+                        $matched = $true; break
+                    }
+                }
+            }
+            if ($matched) { break }
+        }
+    }
+
+    # Generic "visuals" mod/client check (e.g. soup visuals, enough visuals, custom *visuals)
+    $allCheck = @($Slug, $ModName) + @($ModIds) + @(if ($FilePath) { [System.IO.Path]::GetFileName($FilePath) })
+    $isSafeVisual = $false
+    foreach ($v in $allCheck) {
+        if (-not $v) { continue }
+        $vf = ($v.ToLowerInvariant() -replace '[^a-z0-9\-]', '')
+        foreach ($ex in $script:VisualsSafeExclusions) {
+            if ($vf.Contains($ex)) { $isSafeVisual = $true; break }
+        }
+    }
+    if (-not $isSafeVisual) {
+        foreach ($v in $allCheck) {
+            if ($v -and $v -match '(?i)visuals\b') {
+                & $addReason "Visuals mod/client — PvP visuals mods are restricted on most servers (matched: $v)"
+                break
+            }
+        }
+    }
+    if ($FilePath -and $FilePath -match $script:CustomVisualsPathRegex) {
+        & $addReason "Custom visuals launcher dependency — detected path marker '$($matches[1])'"
+    }
+
+    return @($reasons)
+}
+
 function New-JarResultSet {
     [PSCustomObject]@{
-        Verified = [System.Collections.Generic.List[object]]::new()
-        Unknown  = [System.Collections.Generic.List[object]]::new()
-        Chance   = [System.Collections.Generic.List[object]]::new()
-        Susp     = [System.Collections.Generic.List[object]]::new()
-        Bypass   = [System.Collections.Generic.List[object]]::new()
-        Obf      = [System.Collections.Generic.List[object]]::new()
-        Failed   = [System.Collections.Generic.List[object]]::new()
-        Sources  = @{}
+        Verified    = [System.Collections.Generic.List[object]]::new()
+        Blacklisted = [System.Collections.Generic.List[object]]::new()
+        Unknown     = [System.Collections.Generic.List[object]]::new()
+        Chance      = [System.Collections.Generic.List[object]]::new()
+        Susp        = [System.Collections.Generic.List[object]]::new()
+        Bypass      = [System.Collections.Generic.List[object]]::new()
+        Obf         = [System.Collections.Generic.List[object]]::new()
+        Failed      = [System.Collections.Generic.List[object]]::new()
+        Sources     = @{}
     }
 }
 
 function Get-JarResultIssues {
     param($R)
-    return ($R.Susp.Count + $R.Bypass.Count + $R.Obf.Count + $R.Failed.Count)
+    return ($R.Blacklisted.Count + $R.Susp.Count + $R.Bypass.Count + $R.Obf.Count + $R.Failed.Count)
 }
 
 # Same pipeline as the mods folder: hash -> Modrinth/Megabase -> deep/bypass/obfuscation scan
@@ -3899,12 +4058,15 @@ function Invoke-JarPipeline {
     if ($files.Count -eq 0) { return $Set }
 
     $hashes = @{}
+    $sha512s = @{}
     $idx = 0
     foreach ($jar in $files) {
         $idx++
         $spinner = $spinnerFrames[$idx % $spinnerFrames.Length]
         Write-Host "`r[$spinner] Hashing: $idx/$($files.Count)" -ForegroundColor Yellow -NoNewline
-        $hashes[$jar.FullName] = Get-FileSHA1 -Path $jar.FullName
+        $fh = Get-FileHashes -Path $jar.FullName
+        $hashes[$jar.FullName]  = if ($fh) { $fh.Sha1 } else { $null }
+        $sha512s[$jar.FullName] = if ($fh) { $fh.Sha512 } else { $null }
     }
     Write-Host "`r$(' ' * 100)`r" -NoNewline
 
@@ -3919,22 +4081,28 @@ function Invoke-JarPipeline {
     $megaByPath = @{}
     for ($i = 0; $i -lt $megaItems.Count; $i++) { $megaByPath[$megaItems[$i].Path] = $megaResults[$i] }
 
-    $trusted = @{}; $skipDeep = @{}; $skipObf = @{}; $extra = @{}
+    $trusted = @{}; $skipDeep = @{}; $skipObf = @{}; $extra = @{}; $blMap = @{}
     foreach ($jar in $files) {
         $h = $hashes[$jar.FullName]
         $full = $jar.FullName
         $mr = $null
         if ($h -and $mrMap.ContainsKey($h)) { $mr = $mrMap[$h] }
-        $d = Resolve-JarTrust -Path $full -Sha1 $h -Mr $mr -Mb $megaByPath[$full]
+        $d = Resolve-JarTrust -Path $full -Sha1 $h -Mr $mr -Mb $megaByPath[$full] -Sha512 $sha512s[$full]
         $entry = [PSCustomObject]@{ ModName = $d.ModName; FileName = $full; FilePath = $full; Info = $d.Info; AutoWhitelist = $d.Auto; Note = $d.Note }
         if ($d.ExtraFlags) { $extra[$full] = @($d.ExtraFlags) }
+        $mrId = if ($mr) { [string]$mr.Id } else { $null }
+        $blReasons = @(Get-BlacklistReasons -FilePath $full -Slug $d.Slug -ModName $d.ModName -ProjectId $mrId)
+        if ($blReasons.Count -gt 0) {
+            $blMap[$full] = $true
+            $Set.Blacklisted.Add([PSCustomObject]@{ ModName = $d.ModName; FileName = $full; FilePath = $full; Flags = $blReasons; Info = $d.Info })
+        }
         switch ($d.Class) {
-            'Trusted'  { $trusted[$full] = $true; $Set.Verified.Add($entry) }
+            'Trusted'  { $trusted[$full] = $true; if (-not $blMap.ContainsKey($full)) { $Set.Verified.Add($entry) } }
             'Chance'   { $Set.Chance.Add([PSCustomObject]@{ ModName = $d.ModName; Slug = $d.Slug; Downloads = $d.Downloads; FileName = $full; FilePath = $full; Info = $d.Info }) }
             'Verified' {
                 if ($d.SkipDeep) { $skipDeep[$full] = $true }
                 if ($d.SkipObf)  { $skipObf[$full]  = $true }
-                $Set.Verified.Add($entry)
+                if (-not $blMap.ContainsKey($full)) { $Set.Verified.Add($entry) }
             }
             default    { $Set.Unknown.Add([PSCustomObject]@{ FileName = $full; FilePath = $full }) }
         }
@@ -3985,6 +4153,14 @@ function Invoke-JarPipeline {
         if ($bf.Count -gt 0) { $Set.Bypass.Add([PSCustomObject]@{ FileName = $name; Flags = $bf }); $flagged = $true }
         $of = @($r.Obf)
         if ($of.Count -gt 0 -and -not $flagged) { $Set.Obf.Add([PSCustomObject]@{ FileName = $name; Flags = $of }); $flagged = $true }
+        if (-not $blMap.ContainsKey($name)) {
+            $blInternal = @(Get-BlacklistReasons -FilePath $name -ModIds @($r.ModIds) -EntryPaths @($r.EntryPaths))
+            if ($blInternal.Count -gt 0) {
+                $blMap[$name] = $true
+                $Set.Blacklisted.Add([PSCustomObject]@{ ModName = [System.IO.Path]::GetFileNameWithoutExtension($name); FileName = $name; FilePath = $name; Flags = $blInternal; Info = $null })
+                $flagged = $true
+            }
+        }
         if ($flagged) { $Set.Verified = [System.Collections.Generic.List[object]]@($Set.Verified | Where-Object { $_.FileName -ne $name }) }
     }
     return $Set
@@ -4087,6 +4263,11 @@ function Write-JarResultSections {
     if ($otherUnknown.Count -gt 0) {
         Write-SectionHeader -Title "$Prefix — UNKNOWN" -Count $otherUnknown.Count -DotColor Yellow -CountColor Yellow
         Write-UnknownBoxes -Mods $otherUnknown -Sources $R.Sources -ShowPath
+    }
+    if ($R.Blacklisted.Count -gt 0) {
+        Write-SectionHeader -Title "$Prefix — BLACKLISTED" -Count $R.Blacklisted.Count -DotColor Yellow -CountColor Yellow
+        Write-Host ""
+        foreach ($mod in $R.Blacklisted) { Write-BlacklistedCard -Mod $mod }
     }
     if ($R.Susp.Count -gt 0) {
         Write-SectionHeader -Title "$Prefix — SUSPICIOUS" -Count $R.Susp.Count -DotColor Red -CountColor Red
@@ -4229,6 +4410,14 @@ function Write-SuspiciousCard {
     Write-Divider
 }
 
+function Write-BlacklistedCard {
+    param($Mod)
+    Write-CardHeader -Badge "BLACKLISTED" -FileName $Mod.FileName -Fg Black -Bg DarkYellow
+    if ($Mod.ModName) { Write-InfoRow "Mod" ([string]$Mod.ModName) White }
+    if ($Mod.Info -and $Mod.Info.Url) { Write-InfoRow "Link" ([string]$Mod.Info.Url) DarkGray }
+    Write-FlagList -Flags $Mod.Flags -Dot Yellow
+}
+
 function Write-InjectionCard {
     param($Mod)
     Write-CardHeader -Badge "INJECTION" -FileName $Mod.FileName -Fg White -Bg DarkMagenta
@@ -4307,6 +4496,7 @@ function Write-SummaryRow {
 }
 
 $verifiedMods    = [System.Collections.Generic.List[object]]::new()
+$blacklistedMods = [System.Collections.Generic.List[object]]::new()
 $unknownMods     = [System.Collections.Generic.List[object]]::new()
 $suspiciousMods  = [System.Collections.Generic.List[object]]::new()
 $bypassMods      = [System.Collections.Generic.List[object]]::new()
@@ -4376,6 +4566,8 @@ $scanWhere  = if ($script:scanMode -eq 'system') { 'the whole system' } elseif (
 Write-Host "🔍 Pass 1 — Hash verification (Modrinth + Megabase)..." -ForegroundColor Cyan
 
 $hashes = @{}
+$sha512s = @{}
+$dedupKeys = @{}
 $idx = 0
 $hashW = 120
 try { $hashW = [Math]::Max(40, $Host.UI.RawUI.WindowSize.Width) } catch { }
@@ -4386,18 +4578,21 @@ foreach ($jar in $jarFiles) {
     $hLine = "[$spinner] Hashing: $idx/$totalFiles - $showName"
     if ($hLine.Length -gt ($hashW - 2)) { $hLine = $hLine.Substring(0, $hashW - 5) + '...' }
     Write-Host ("`r" + $hLine.PadRight($hashW - 1)) -ForegroundColor Yellow -NoNewline
-    $hashes[$jar.FullName] = Get-FileSHA1 -Path $jar.FullName
+    $fh = Get-FileHashes -Path $jar.FullName
+    $hashes[$jar.FullName]    = if ($fh) { $fh.Sha1 } else { $null }
+    $sha512s[$jar.FullName]   = if ($fh) { $fh.Sha512 } else { $null }
+    $dedupKeys[$jar.FullName] = if ($fh) { "$($fh.Size):$($fh.Sha512)" } else { $null }
 }
 Write-Host ("`r" + (' ' * ($hashW - 1)) + "`r") -NoNewline
 
-# Dedupe only for system/launcher scans (custom scope preserves previous behavior).
+# Dedupe only for system/launcher scans (keyed by exact byte size + SHA-512 to prevent SHA-1 collisions).
 if ($script:scanMode -eq 'system' -or $script:scanMode -eq 'launchers') {
     $kept = [System.Collections.Generic.List[object]]::new()
     foreach ($jar in $jarFiles) {
-        $h = $hashes[$jar.FullName]
-        if ($h) {
-            if ($script:HashPrimary.ContainsKey($h)) {
-                $primary = $script:HashPrimary[$h]
+        $dk = $dedupKeys[$jar.FullName]
+        if ($dk) {
+            if ($script:HashPrimary.ContainsKey($dk)) {
+                $primary = $script:HashPrimary[$dk]
                 if ($primary -ne $jar.FullName) {
                     if (-not $script:PathDupes.ContainsKey($primary)) {
                         $script:PathDupes[$primary] = New-Object System.Collections.Generic.List[string]
@@ -4408,7 +4603,7 @@ if ($script:scanMode -eq 'system' -or $script:scanMode -eq 'launchers') {
                     continue
                 }
             } else {
-                $script:HashPrimary[$h] = $jar.FullName
+                $script:HashPrimary[$dk] = $jar.FullName
             }
         }
         [void]$kept.Add($jar)
@@ -4418,7 +4613,7 @@ if ($script:scanMode -eq 'system' -or $script:scanMode -eq 'launchers') {
         $totalFiles = $jarFiles.Count
         $modWord = if ($totalFiles -eq 1) { "mod" } else { "mods" }
         $dupWord = if ($script:DuplicateCount -eq 1) { 'duplicate' } else { 'duplicates' }
-        Write-Host "   ↺ Merged $($script:DuplicateCount) $dupWord with identical SHA-1" -ForegroundColor DarkGray
+        Write-Host "   ↺ Merged $($script:DuplicateCount) $dupWord with identical SHA-512" -ForegroundColor DarkGray
     }
 }
 
@@ -4439,6 +4634,8 @@ for ($i = 0; $i -lt $megaItems.Count; $i++) { $megaByPath[$megaItems[$i].Path] =
 
 $extraFlags = @{}
 $relByPath  = @{}
+$blacklistedPaths = @{}
+$infoByPath = @{}
 foreach ($jar in $jarFiles) {
     $h = $hashes[$jar.FullName]
     $rel = if ($script:scanMode -eq 'system' -or $script:scanMode -eq 'launchers') {
@@ -4450,8 +4647,22 @@ foreach ($jar in $jarFiles) {
 
     $mr = $null
     if ($h -and $mrMap.ContainsKey($h)) { $mr = $mrMap[$h] }
-    $d = Resolve-JarTrust -Path $jar.FullName -Sha1 $h -Mr $mr -Mb $megaByPath[$jar.FullName]
+    $d = Resolve-JarTrust -Path $jar.FullName -Sha1 $h -Mr $mr -Mb $megaByPath[$jar.FullName] -Sha512 $sha512s[$jar.FullName]
     if ($d.ExtraFlags) { $extraFlags[$jar.FullName] = @($d.ExtraFlags) }
+    $infoByPath[$jar.FullName] = @{ ModName = $d.ModName; Info = $d.Info }
+
+    $mrId = if ($mr) { [string]$mr.Id } else { $null }
+    $blReasons = @(Get-BlacklistReasons -FilePath $jar.FullName -Slug $d.Slug -ModName $d.ModName -ProjectId $mrId)
+    if ($blReasons.Count -gt 0) {
+        $blacklistedPaths[$jar.FullName] = $true
+        $blacklistedMods.Add([PSCustomObject]@{
+            ModName  = $d.ModName
+            FileName = $rel
+            FilePath = $jar.FullName
+            Flags    = $blReasons
+            Info     = $d.Info
+        })
+    }
 
     $entry = [PSCustomObject]@{
         ModName       = $d.ModName
@@ -4464,7 +4675,7 @@ foreach ($jar in $jarFiles) {
     switch ($d.Class) {
         'Trusted' {
             $trustedFiles[$jar.FullName] = $true
-            $verifiedMods.Add($entry)
+            if (-not $blacklistedPaths.ContainsKey($jar.FullName)) { $verifiedMods.Add($entry) }
         }
         'Chance' {
             $chanceMods.Add([PSCustomObject]@{
@@ -4475,7 +4686,7 @@ foreach ($jar in $jarFiles) {
         'Verified' {
             if ($d.SkipDeep) { $whitelistedFiles[$jar.FullName] = $true }
             if ($d.SkipObf)  { $highDlFiles[$jar.FullName] = $true }
-            $verifiedMods.Add($entry)
+            if (-not $blacklistedPaths.ContainsKey($jar.FullName)) { $verifiedMods.Add($entry) }
         }
         default {
             $unknownMods.Add([PSCustomObject]@{ FileName = $rel; FilePath = $jar.FullName })
@@ -4548,8 +4759,24 @@ for ($ri = 0; $ri -lt $scanItems.Count; $ri++) {
 
     $obfFlags = @($r.Obf)
     if ($obfFlags.Count -gt 0 -and -not $flaggedNow) {
-        $obfuscatedMods.Add([PSCustomObject]@{ FileName = $rel; Flags = $obfFlags })
+        $obfuscatedMods.Add([PSCustomObject]@{ FileName = $rel; FilePath = $path; Flags = $obfFlags })
         $flaggedNow = $true
+    }
+
+    if (-not $blacklistedPaths.ContainsKey($path)) {
+        $blInternal = @(Get-BlacklistReasons -FilePath $path -ModIds @($r.ModIds) -EntryPaths @($r.EntryPaths))
+        if ($blInternal.Count -gt 0) {
+            $blacklistedPaths[$path] = $true
+            $ib = $infoByPath[$path]
+            $blacklistedMods.Add([PSCustomObject]@{
+                ModName  = $(if ($ib) { $ib.ModName } else { [System.IO.Path]::GetFileNameWithoutExtension($path) })
+                FileName = $rel
+                FilePath = $path
+                Flags    = $blInternal
+                Info     = $(if ($ib) { $ib.Info } else { $null })
+            })
+            $flaggedNow = $true
+        }
     }
 
     if ($flaggedNow) {
@@ -4667,6 +4894,14 @@ if ($unknownMods.Count -gt 0) {
     Write-UnknownBoxes -Mods $unknownMods -Sources $sources
 }
 
+if ($blacklistedMods.Count -gt 0) {
+    Write-SectionHeader -Title "BLACKLISTED MODS" -Count $blacklistedMods.Count -DotColor Yellow -CountColor Yellow
+    Write-Host ""
+    foreach ($mod in $blacklistedMods) {
+        Write-BlacklistedCard -Mod $mod
+    }
+}
+
 if ($suspiciousMods.Count -gt 0) {
     Write-SectionHeader -Title "SUSPICIOUS MODS" -Count $suspiciousMods.Count -DotColor Red -CountColor Red
     Write-Host ""
@@ -4756,6 +4991,7 @@ Write-BoxMid
 Write-SummaryRow "Total files scanned" $totalFiles White
 if ($script:DuplicateCount -gt 0) { Write-SummaryRow "Duplicates merged" $script:DuplicateCount DarkGray -DimZero }
 Write-SummaryRow "Verified mods" ($verifiedMods.Count) Green
+Write-SummaryRow "Blacklisted mods" ($blacklistedMods.Count) Yellow -DimZero
 Write-SummaryRow "Modrinth chance" ($chanceMods.Count) Cyan -DimZero
 Write-SummaryRow "Unknown mods" ($unknownMods.Count) Yellow -DimZero
 Write-SummaryRow "Suspicious mods" ($suspiciousMods.Count) Red -DimZero
@@ -4777,6 +5013,7 @@ try {
     $null = $lines.Add("Total files scanned: $totalFiles")
     if ($script:DuplicateCount -gt 0) { $null = $lines.Add("Duplicates merged:   $($script:DuplicateCount)") }
     $null = $lines.Add("Verified mods:       $($verifiedMods.Count)")
+    $null = $lines.Add("Blacklisted mods:    $($blacklistedMods.Count)")
     $null = $lines.Add("Modrinth chance:     $($chanceMods.Count)")
     $null = $lines.Add("Unknown mods:        $($unknownMods.Count)")
     $null = $lines.Add("Suspicious mods:     $($suspiciousMods.Count)")
@@ -4805,6 +5042,14 @@ try {
             foreach ($extra in (Get-ExtraPaths -Path $mod.FilePath)) { $null = $lines.Add("  ↳ $(Get-FullDisplayForPath -Path $extra)") }
             $src = if ($sources.ContainsKey($mod.FileName) -and $sources[$mod.FileName].Label) { $sources[$mod.FileName].Label } else { '?' }
             $null = $lines.Add("  Source: $src")
+        }
+    }
+    if ($blacklistedMods.Count -gt 0) {
+        $null = $lines.Add(''); $null = $lines.Add('BLACKLISTED MODS')
+        foreach ($mod in $blacklistedMods) {
+            $null = $lines.Add("! $($mod.ModName) -> $(Get-FullDisplay -Path $mod.FilePath -Name $mod.FileName)")
+            foreach ($extra in (Get-ExtraPaths -Path $mod.FilePath)) { $null = $lines.Add("  ↳ $(Get-FullDisplayForPath -Path $extra)") }
+            foreach ($flag in @($mod.Flags)) { $null = $lines.Add("  $flag") }
         }
     }
     if ($suspiciousMods.Count -gt 0) {
