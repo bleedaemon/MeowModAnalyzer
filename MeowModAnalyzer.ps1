@@ -1,4 +1,4 @@
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+﻿[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 [Console]::InputEncoding  = [System.Text.Encoding]::UTF8
 $OutputEncoding           = [System.Text.Encoding]::UTF8
 chcp 65001 | Out-Null
@@ -408,23 +408,41 @@ public class ModScanResult
     public List<string> Patterns = new List<string>();
     public List<string> Strings = new List<string>();
     public List<string> Fullwidth = new List<string>();
+    public Dictionary<string, List<string>> PatternLocations = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+    public Dictionary<string, List<string>> StringLocations = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+    public Dictionary<string, List<string>> FullwidthLocations = new Dictionary<string, List<string>>(StringComparer.Ordinal);
 }
 
 public static class ModScan
 {
+    private static void AddHit(Dictionary<string, List<string>> map, string key, string loc)
+    {
+        List<string> list;
+        if (!map.TryGetValue(key, out list))
+        {
+            list = new List<string>();
+            map[key] = list;
+        }
+        if (!string.IsNullOrEmpty(loc) && list.Count < 50 && !list.Contains(loc))
+            list.Add(loc);
+    }
+
     public static ModScanResult Run(ZipTree t, Regex pattern, string[] ascii, string[] wide, string[] foldNeedles, string[] foldOriginals, Regex fullwidth, Regex patternCI)
     {
-        Dictionary<string, bool> pats = new Dictionary<string, bool>(StringComparer.Ordinal);
-        Dictionary<string, bool> strs = new Dictionary<string, bool>(StringComparer.Ordinal);
-        Dictionary<string, bool> fws = new Dictionary<string, bool>(StringComparer.Ordinal);
+        Dictionary<string, List<string>> pats = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        Dictionary<string, List<string>> strs = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        Dictionary<string, List<string>> fws = new Dictionary<string, List<string>>(StringComparer.Ordinal);
         List<string> tmp = new List<string>();
 
         // entry names (also folded, so a homoglyph in a package name does not hide it)
-        string all = t.AllPaths();
-        foreach (Match m in pattern.Matches(all)) pats[m.Value] = true;
-        string foldedNames = TextFold.Fold(all);
-        if (foldedNames != all) foreach (Match m in pattern.Matches(foldedNames)) pats[m.Value] = true;
-        if (patternCI != null) foreach (Match m in patternCI.Matches(foldedNames)) pats[m.Value] = true;
+        for (int i = 0; i < t.Count; i++)
+        {
+            string ep = t.Paths[i];
+            foreach (Match m in pattern.Matches(ep)) AddHit(pats, m.Value, ep);
+            string foldedEp = TextFold.Fold(ep);
+            if (foldedEp != ep) foreach (Match m in pattern.Matches(foldedEp)) AddHit(pats, m.Value, ep);
+            if (patternCI != null) foreach (Match m in patternCI.Matches(foldedEp)) AddHit(pats, m.Value, ep);
+        }
 
         for (int i = 0; i < t.Count; i++)
         {
@@ -433,19 +451,20 @@ public static class ModScan
             if (k == ZipTree.KOther && t.Sizes[i] > 2L * 1024 * 1024) continue;    // big opaque blobs (textures, sounds ...)
             byte[] b = t.Read(i, t.MaxEntry);
             if (b == null) continue;
+            string ep = t.Paths[i];
 
             string asc = Encoding.ASCII.GetString(b);
-            foreach (Match m in pattern.Matches(asc)) pats[m.Value] = true;
+            foreach (Match m in pattern.Matches(asc)) AddHit(pats, m.Value, ep);
             for (int a = 0; a < ascii.Length; a++)
-                if (asc.IndexOf(ascii[a], StringComparison.Ordinal) >= 0) strs[ascii[a]] = true;
+                if (asc.IndexOf(ascii[a], StringComparison.Ordinal) >= 0) AddHit(strs, ascii[a], ep);
 
             string utf8 = null;
             if (Encoding.UTF8.GetCharCount(b) != b.Length)
             {
                 utf8 = Encoding.UTF8.GetString(b);
                 for (int w = 0; w < wide.Length; w++)
-                    if (utf8.IndexOf(wide[w], StringComparison.Ordinal) >= 0) strs[wide[w]] = true;
-                foreach (Match m in fullwidth.Matches(utf8)) fws[m.Value] = true;
+                    if (utf8.IndexOf(wide[w], StringComparison.Ordinal) >= 0) AddHit(strs, wide[w], ep);
+                foreach (Match m in fullwidth.Matches(utf8)) AddHit(fws, m.Value, ep);
             }
 
             string cp = null;
@@ -453,17 +472,20 @@ public static class ModScan
             if (cp == null) cp = utf8 != null ? utf8 : Encoding.UTF8.GetString(b);
             if (cp.Length == 0) continue;
             string fc = TextFold.Fold(cp);
-            foreach (Match m in pattern.Matches(fc)) pats[m.Value] = true;
-            if (patternCI != null) foreach (Match m in patternCI.Matches(fc)) pats[m.Value] = true;
+            foreach (Match m in pattern.Matches(fc)) AddHit(pats, m.Value, ep);
+            if (patternCI != null) foreach (Match m in patternCI.Matches(fc)) AddHit(pats, m.Value, ep);
             tmp.Clear();
             FoldMatch.FindAll(fc, foldNeedles, foldOriginals, tmp);
-            foreach (string s in tmp) strs[s] = true;
-            if (fc != cp) foreach (Match m in fullwidth.Matches(cp)) fws[m.Value] = true;
+            foreach (string s in tmp) AddHit(strs, s, ep);
+            if (fc != cp) foreach (Match m in fullwidth.Matches(cp)) AddHit(fws, m.Value, ep);
         }
         ModScanResult r = new ModScanResult();
         r.Patterns.AddRange(pats.Keys);
         r.Strings.AddRange(strs.Keys);
         r.Fullwidth.AddRange(fws.Keys);
+        r.PatternLocations = pats;
+        r.StringLocations = strs;
+        r.FullwidthLocations = fws;
         return r;
     }
 }
@@ -1371,8 +1393,7 @@ $script:SkipDirNames = @(
     'ProgramData','Windows.old','Recovery','PerfLogs'
 )
 
-$script:ArchiveTemp = Join-Path ([System.IO.Path]::GetTempPath()) ("meowmodanalyzer-archives-" + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Force -Path $script:ArchiveTemp | Out-Null
+$script:ArchiveTemp = $null
 $script:JarOrigin = @{}
 $script:HashPrimary = @{}
 $script:PathDupes = @{}
@@ -1441,8 +1462,8 @@ function Get-DefaultCustomPath {
 function Test-JarCandidate {
     param([string]$Name)
     if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
-    # Accept .jar as an extension segment (e.g. example.jar.disabled) and plain .zip mod files.
-    return ($Name -match '(?i)\.jar(?:\.[^.\\/]+)*$' -or $Name -match '(?i)\.zip$')
+    # Accept .jar as an extension segment (e.g. example.jar.disabled), not plain .zip archives.
+    return ($Name -match '(?i)\.jar(?:\.[^.\\/]+)*$')
 }
 
 function Test-SkipJarPath {
@@ -1601,12 +1622,18 @@ function Test-SkipArchiveEntry {
     return $false
 }
 
-function Expand-ArchiveJars {
-    param([string]$Archive, [int]$Index)
+function Format-Bytes {
+    param([long]$Bytes)
+    if ($Bytes -ge 1GB) { return ('{0:0.##} GB' -f ($Bytes / 1GB)) }
+    if ($Bytes -ge 1MB) { return ('{0:0.##} MB' -f ($Bytes / 1MB)) }
+    if ($Bytes -ge 1KB) { return ('{0:0.##} KB' -f ($Bytes / 1KB)) }
+    return "$Bytes B"
+}
 
-    $dest = Join-Path $script:ArchiveTemp ("a{0}" -f $Index)
-    New-Item -ItemType Directory -Force -Path $dest | Out-Null
-
+function Get-ArchiveJarEstimate {
+    param([string]$Archive)
+    $count = 0
+    [long]$bytes = 0
     $fileName = [System.IO.Path]::GetFileName($Archive).ToLowerInvariant()
     $ext      = [System.IO.Path]::GetExtension($Archive).ToLowerInvariant()
 
@@ -1619,6 +1646,180 @@ function Expand-ArchiveJars {
                     if (Test-SkipArchiveEntry $entry.FullName) { continue }
                     $base = [System.IO.Path]::GetFileName($entry.FullName)
                     if (-not $base) { continue }
+                    $count++
+                    try { $bytes += [long]$entry.Length } catch { }
+                }
+            } finally { $zip.Dispose() }
+        } catch { }
+    }
+    elseif ($fileName -like '*.tar.gz' -or $fileName -like '*.tgz' -or $ext -eq '.tar') {
+        $tar = Get-Command tar -ErrorAction SilentlyContinue
+        if ($tar) {
+            try {
+                foreach ($line in @(& $tar.Source -tvf $Archive 2>$null)) {
+                    if (-not $line) { continue }
+                    $parts = $line.Trim() -split '\s+'
+                    if ($parts.Count -lt 2) { continue }
+                    $entryPath = $parts[$parts.Count - 1]
+                    if (-not (Test-JarCandidate $entryPath)) { continue }
+                    if (Test-SkipArchiveEntry $entryPath) { continue }
+                    $count++
+                    foreach ($tok in $parts) {
+                        $sz = 0L
+                        if ([long]::TryParse($tok, [ref]$sz) -and $sz -gt 0) { $bytes += $sz; break }
+                    }
+                }
+            } catch { }
+        }
+    }
+    elseif ($ext -eq '.rar' -or $ext -eq '.7z') {
+        $seven = Get-Command 7z -ErrorAction SilentlyContinue
+        if (-not $seven) { $seven = Get-Command 7za -ErrorAction SilentlyContinue }
+        if ($seven) {
+            try {
+                $curPath = $null; [long]$curSize = 0
+                foreach ($line in @(& $seven.Source l -slt $Archive 2>$null)) {
+                    if ($line -match '^Path = (.+)$') {
+                        if ($curPath -and (Test-JarCandidate $curPath) -and -not (Test-SkipArchiveEntry $curPath)) {
+                            $count++; $bytes += $curSize
+                        }
+                        $curPath = $matches[1].Trim(); $curSize = 0
+                    } elseif ($line -match '^Size = (\d+)$') {
+                        $curSize = [long]$matches[1]
+                    }
+                }
+                if ($curPath -and (Test-JarCandidate $curPath) -and -not (Test-SkipArchiveEntry $curPath)) {
+                    $count++; $bytes += $curSize
+                }
+            } catch { }
+        }
+        elseif ($ext -eq '.rar') {
+            $unrar = Get-Command unrar -ErrorAction SilentlyContinue
+            if ($unrar) {
+                try {
+                    foreach ($line in @(& $unrar.Source lb $Archive 2>$null)) {
+                        $ep = $line.Trim()
+                        if ($ep -and (Test-JarCandidate $ep) -and -not (Test-SkipArchiveEntry $ep)) { $count++ }
+                    }
+                    if ($count -gt 0) { try { $bytes = (Get-Item -LiteralPath $Archive).Length } catch { } }
+                } catch { }
+            } else {
+                $bsdtar = Get-Command bsdtar -ErrorAction SilentlyContinue
+                if ($bsdtar) {
+                    try {
+                        foreach ($line in @(& $bsdtar.Source -tvf $Archive 2>$null)) {
+                            $parts = $line.Trim() -split '\s+'
+                            if ($parts.Count -lt 2) { continue }
+                            $entryPath = $parts[$parts.Count - 1]
+                            if (-not (Test-JarCandidate $entryPath)) { continue }
+                            if (Test-SkipArchiveEntry $entryPath) { continue }
+                            $count++
+                            foreach ($tok in $parts) {
+                                $sz = 0L
+                                if ([long]::TryParse($tok, [ref]$sz) -and $sz -gt 0) { $bytes += $sz; break }
+                            }
+                        }
+                    } catch { }
+                }
+            }
+        }
+    }
+
+    return [PSCustomObject]@{ Archive = $Archive; JarCount = $count; EstBytes = $bytes }
+}
+
+function Select-ArchiveTempDrive {
+    param([long]$EstimatedBytes)
+
+    $drives = New-Object System.Collections.ArrayList
+    try {
+        foreach ($d in [System.IO.DriveInfo]::GetDrives()) {
+            if ($d.DriveType -eq [System.IO.DriveType]::Fixed -and $d.IsReady) {
+                [void]$drives.Add($d)
+            }
+        }
+    } catch { }
+
+    $defaultTemp = [System.IO.Path]::GetTempPath()
+    $defaultRoot = ''
+    try { $defaultRoot = [System.IO.Path]::GetPathRoot($defaultTemp) } catch { }
+    $guidName = "meowmodanalyzer-archives-" + [guid]::NewGuid().ToString('N')
+
+    if ($drives.Count -eq 0) {
+        $script:ArchiveTemp = Join-Path $defaultTemp $guidName
+        New-Item -ItemType Directory -Force -Path $script:ArchiveTemp | Out-Null
+        return
+    }
+
+    $defaultIdx = 1
+    for ($i = 0; $i -lt $drives.Count; $i++) {
+        if ($defaultRoot -and $drives[$i].RootDirectory.FullName -ieq $defaultRoot) {
+            $defaultIdx = $i + 1
+            break
+        }
+    }
+
+    Write-Host "   Select disk for temp folder (estimated need: $(Format-Bytes $EstimatedBytes)):" -ForegroundColor White
+    for ($i = 0; $i -lt $drives.Count; $i++) {
+        $d = $drives[$i]
+        $free = [long]$d.AvailableFreeSpace
+        $low  = ($EstimatedBytes -gt 0 -and $free -lt $EstimatedBytes)
+        $defTag = if (($i + 1) -eq $defaultIdx) { " (default)" } else { "" }
+        Write-Host ("     [{0}] {1}  " -f ($i + 1), $d.RootDirectory.FullName) -ForegroundColor Cyan -NoNewline
+        Write-Host ("{0} free" -f (Format-Bytes $free)) -ForegroundColor $(if ($low) { 'Red' } else { 'Gray' }) -NoNewline
+        if ($low) { Write-Host " [LOW SPACE]" -ForegroundColor Red -NoNewline }
+        Write-Host $defTag -ForegroundColor DarkGray
+    }
+
+    $chosenIdx = $defaultIdx
+    if ($drives.Count -gt 1) {
+        Write-Host "   Disk [$defaultIdx]: " -ForegroundColor White -NoNewline
+        $sel = (Read-Host).Trim()
+        $parsed = 0
+        if ($sel -and [int]::TryParse($sel, [ref]$parsed) -and $parsed -ge 1 -and $parsed -le $drives.Count) {
+            $chosenIdx = $parsed
+        }
+    }
+
+    $chosenDrive = $drives[$chosenIdx - 1]
+    if ($defaultRoot -and $chosenDrive.RootDirectory.FullName -ieq $defaultRoot) {
+        $candidate = Join-Path $defaultTemp $guidName
+    } else {
+        $candidate = Join-Path $chosenDrive.RootDirectory.FullName $guidName
+    }
+
+    try {
+        New-Item -ItemType Directory -Force -Path $candidate -ErrorAction Stop | Out-Null
+        $script:ArchiveTemp = $candidate
+    } catch {
+        Write-Host "   ⚠️  Could not create temp folder on $($chosenDrive.RootDirectory.FullName), falling back to default TEMP" -ForegroundColor Yellow
+        $script:ArchiveTemp = Join-Path $defaultTemp $guidName
+        New-Item -ItemType Directory -Force -Path $script:ArchiveTemp | Out-Null
+    }
+    Write-Host "   Temp folder: $($script:ArchiveTemp)" -ForegroundColor DarkGray
+}
+
+function Expand-ArchiveJars {
+    param([string]$Archive, [int]$Index)
+
+    $dest = Join-Path $script:ArchiveTemp ("a{0}" -f $Index)
+    $destCreated = $false
+    $fileName = [System.IO.Path]::GetFileName($Archive).ToLowerInvariant()
+    $ext      = [System.IO.Path]::GetExtension($Archive).ToLowerInvariant()
+
+    if ($ext -eq '.zip' -or $ext -eq '.mcpack') {
+        try {
+            $zip = [System.IO.Compression.ZipFile]::OpenRead($Archive)
+            try {
+                foreach ($entry in $zip.Entries) {
+                    if (-not (Test-JarCandidate $entry.FullName)) { continue }
+                    if (Test-SkipArchiveEntry $entry.FullName) { continue }
+                    $base = [System.IO.Path]::GetFileName($entry.FullName)
+                    if (-not $base) { continue }
+                    if (-not $destCreated) {
+                        New-Item -ItemType Directory -Force -Path $dest | Out-Null
+                        $destCreated = $true
+                    }
                     try {
                         [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $dest $base), $true)
                     } catch { }
@@ -1629,6 +1830,8 @@ function Expand-ArchiveJars {
     elseif ($fileName -like '*.tar.gz' -or $fileName -like '*.tgz' -or $ext -eq '.tar') {
         $tar = Get-Command tar -ErrorAction SilentlyContinue
         if ($tar) {
+            New-Item -ItemType Directory -Force -Path $dest | Out-Null
+            $destCreated = $true
             & $tar.Source -xf $Archive -C $dest '*.jar' '*.JAR' '*.jar.*' '*.JAR.*' 2>$null | Out-Null
             if ($LASTEXITCODE -ne 0) {
                 & $tar.Source -xf $Archive -C $dest '*.jar' '*.jar.*' 2>$null | Out-Null
@@ -1639,22 +1842,36 @@ function Expand-ArchiveJars {
         $seven = Get-Command 7z -ErrorAction SilentlyContinue
         if (-not $seven) { $seven = Get-Command 7za -ErrorAction SilentlyContinue }
         if ($seven) {
+            New-Item -ItemType Directory -Force -Path $dest | Out-Null
+            $destCreated = $true
             & $seven.Source x -y ("-o{0}" -f $dest) $Archive '*.jar' '*.jar.*' 2>$null | Out-Null
         }
         elseif ($ext -eq '.rar') {
             $unrar = Get-Command unrar -ErrorAction SilentlyContinue
             if ($unrar) {
+                New-Item -ItemType Directory -Force -Path $dest | Out-Null
+                $destCreated = $true
                 & $unrar.Source x -o+ -inul $Archive '*.jar' '*.jar.*' ($dest + [System.IO.Path]::DirectorySeparatorChar) 2>$null | Out-Null
             } else {
                 $bsdtar = Get-Command bsdtar -ErrorAction SilentlyContinue
-                if ($bsdtar) { & $bsdtar.Source -xf $Archive -C $dest '*.jar' '*.jar.*' 2>$null | Out-Null }
+                if ($bsdtar) {
+                    New-Item -ItemType Directory -Force -Path $dest | Out-Null
+                    $destCreated = $true
+                    & $bsdtar.Source -xf $Archive -C $dest '*.jar' '*.jar.*' 2>$null | Out-Null
+                }
             }
         }
     }
 
-    Get-ChildItem -LiteralPath $dest -Recurse -File -ErrorAction SilentlyContinue |
-        Where-Object { Test-JarCandidate $_.Name } |
-        ForEach-Object { Add-JarFile -Path $_.FullName -Origin $Archive }
+    if ($destCreated) {
+        $extracted = @(Get-ChildItem -LiteralPath $dest -Recurse -File -ErrorAction SilentlyContinue |
+            Where-Object { Test-JarCandidate $_.Name })
+        if ($extracted.Count -eq 0) {
+            Remove-Item -LiteralPath $dest -Recurse -Force -ErrorAction SilentlyContinue
+        } else {
+            foreach ($f in $extracted) { Add-JarFile -Path $f.FullName -Origin $Archive }
+        }
+    }
 }
 
 function Add-SystemJars {
@@ -1689,7 +1906,7 @@ function Add-SystemJars {
                     $subName = [System.IO.Path]::GetFileName($sub)
                     if ($script:SkipDirNames -contains $subName) { continue }
                     if ($systemPaths -contains $sub) { continue }
-                    if ($sub -ieq $script:ArchiveTemp) { continue }
+                    if ($script:ArchiveTemp -and $sub -ieq $script:ArchiveTemp) { continue }
                     try {
                         if (([System.IO.File]::GetAttributes($sub) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
                     } catch { continue }
@@ -1699,11 +1916,36 @@ function Add-SystemJars {
         }
     }
 
-    Write-Host "   archives found: $($archives.Count)" -ForegroundColor Gray
-    $i = 0
+    if ($archives.Count -eq 0) {
+        Write-Host "   archives found: 0" -ForegroundColor Gray
+        return
+    }
+
+    Write-Host "   checking $($archives.Count) archive(s) for embedded jars..." -ForegroundColor Gray
+    $withJars = New-Object System.Collections.ArrayList
+    $totalArchiveJars = 0
+    [long]$totalEstBytes = 0
     foreach ($archive in $archives) {
+        $est = Get-ArchiveJarEstimate -Archive $archive
+        if ($est.JarCount -gt 0) {
+            [void]$withJars.Add($est)
+            $totalArchiveJars += $est.JarCount
+            $totalEstBytes += $est.EstBytes
+        }
+    }
+
+    if ($withJars.Count -eq 0) {
+        Write-Host "   archives with jars: 0/$($archives.Count) (no temp space needed)" -ForegroundColor Gray
+        return
+    }
+
+    Write-Host "   archives with jars: $($withJars.Count)/$($archives.Count) ($totalArchiveJars jar(s), estimated temp space: $(Format-Bytes $totalEstBytes))" -ForegroundColor Cyan
+    Select-ArchiveTempDrive -EstimatedBytes $totalEstBytes
+
+    $i = 0
+    foreach ($item in $withJars) {
         $i++
-        Expand-ArchiveJars -Archive $archive -Index $i
+        Expand-ArchiveJars -Archive $item.Archive -Index $i
     }
 }
 
@@ -2171,11 +2413,15 @@ function Get-ModResult {
     $foundPatterns  = [System.Collections.Generic.HashSet[string]]::new()
     $foundStrings   = [System.Collections.Generic.HashSet[string]]::new()
     $foundFullwidth = [System.Collections.Generic.HashSet[string]]::new()
-    foreach ($x in $r.Patterns)  { [void]$foundPatterns.Add($x) }
-    foreach ($x in $r.Strings)   { [void]$foundStrings.Add($x) }
-    foreach ($x in $r.Fullwidth) { [void]$foundFullwidth.Add($x) }
+    $patLocs = @{}
+    $strLocs = @{}
+    $fwRawLocs = @{}
+    foreach ($x in $r.Patterns)  { [void]$foundPatterns.Add($x);  if ($r.PatternLocations.ContainsKey($x))  { $patLocs[$x]   = @($r.PatternLocations[$x]) } }
+    foreach ($x in $r.Strings)   { [void]$foundStrings.Add($x);   if ($r.StringLocations.ContainsKey($x))   { $strLocs[$x]   = @($r.StringLocations[$x]) } }
+    foreach ($x in $r.Fullwidth) { [void]$foundFullwidth.Add($x); if ($r.FullwidthLocations.ContainsKey($x)) { $fwRawLocs[$x] = @($r.FullwidthLocations[$x]) } }
 
     $resolvedFullwidth = [System.Collections.Generic.HashSet[string]]::new()
+    $resolvedFwLocs = @{}
     foreach ($fw in @($foundFullwidth)) {
         if ($fw.Length -lt 3) { continue }
         $bestMatch = $null
@@ -2184,22 +2430,42 @@ function Get-ModResult {
                 if ($null -eq $bestMatch -or $cs.Length -lt $bestMatch.Length) { $bestMatch = $cs }
             }
         }
-        if ($null -ne $bestMatch) {
-            [void]$resolvedFullwidth.Add($bestMatch)
-        } elseif ($fw.Length -ge 6) {
-            [void]$resolvedFullwidth.Add($fw)
+        $target = $null
+        if ($null -ne $bestMatch) { $target = $bestMatch }
+        elseif ($fw.Length -ge 6) { $target = $fw }
+        if ($null -ne $target) {
+            [void]$resolvedFullwidth.Add($target)
+            if (-not $resolvedFwLocs.ContainsKey($target)) { $resolvedFwLocs[$target] = [System.Collections.Generic.List[string]]::new() }
+            if ($fwRawLocs.ContainsKey($fw)) {
+                foreach ($loc in $fwRawLocs[$fw]) {
+                    if ($resolvedFwLocs[$target].Count -lt 50 -and -not $resolvedFwLocs[$target].Contains($loc)) {
+                        $resolvedFwLocs[$target].Add($loc)
+                    }
+                }
+            }
         }
     }
     $resolved = @($resolvedFullwidth)
     $finalFullwidth = [System.Collections.Generic.HashSet[string]]::new()
+    $finalFwLocs = @{}
     foreach ($fw in $resolved) {
         $isRedundant = $false
         foreach ($other in $resolved) {
             if ($fw.Length -lt $other.Length -and $other.Contains($fw)) { $isRedundant = $true; break }
         }
-        if (-not $isRedundant) { [void]$finalFullwidth.Add($fw) }
+        if (-not $isRedundant) {
+            [void]$finalFullwidth.Add($fw)
+            if ($resolvedFwLocs.ContainsKey($fw)) { $finalFwLocs[$fw] = @($resolvedFwLocs[$fw]) }
+        }
     }
-    return @{ Patterns = $foundPatterns; Strings = $foundStrings; Fullwidth = $finalFullwidth }
+    return @{
+        Patterns           = $foundPatterns
+        Strings            = $foundStrings
+        Fullwidth          = $finalFullwidth
+        PatternLocations   = $patLocs
+        StringLocations    = $strLocs
+        FullwidthLocations = $finalFwLocs
+    }
 }
 
 function Get-BypassFlags {
@@ -2412,59 +2678,158 @@ function Invoke-Parallel {
     $sync.Index = 0
     $sync.Item = ''
 
-    $jobs = [System.Collections.Generic.List[object]]::new()
-    for ($i = 0; $i -lt $Items.Count; $i++) {
-        $ps = [powershell]::Create()
-        $ps.RunspacePool = $pool
-        [void]$ps.AddScript($Worker).AddArgument($Items[$i]).AddArgument($Shared).AddArgument($sync)
-        $jobs.Add(@{ PS = $ps; Handle = $ps.BeginInvoke(); Index = $i })
+    $winW = 120
+    $winH = 30
+    $canCursor = $false
+    $baseTop = 0
+    try {
+        $winW = [Math]::Max(40, $Host.UI.RawUI.WindowSize.Width)
+        $winH = [Math]::Max(10, $Host.UI.RawUI.WindowSize.Height)
+        if (-not [Console]::IsOutputRedirected) {
+            $baseTop = [Console]::CursorTop
+            $canCursor = $true
+        }
+    } catch { $canCursor = $false }
+
+    $shownWorkers = [Math]::Min($threads, [Math]::Max(1, $winH - 4))
+    $extraRow = if ($threads -gt $shownWorkers) { 1 } else { 0 }
+    $totalRows = 1 + $shownWorkers + $extraRow
+    if ($canCursor) {
+        for ($r = 0; $r -lt $totalRows; $r++) { Write-Host "" }
+        try {
+            $baseTop = [Math]::Max(0, [Console]::CursorTop - $totalRows)
+            [Console]::CursorVisible = $false
+        } catch { $canCursor = $false }
     }
 
+    $slots = New-Object object[] $threads
+    $queuePos = 0
+    $done = 0
     $startTime = [DateTime]::UtcNow
     $timedOut  = $false
     $tick = 0
-    while ($true) {
-        $done = 0
-        foreach ($j in $jobs) { if ($j.Handle.IsCompleted) { $done++ } }
-        $sync.Done = $done
-        $spinner = $spinnerFrames[$tick % $spinnerFrames.Length]
-        $cur = [string]$sync.Item
-        $suffix = if ($cur) { "  $cur" } else { "" }
-        $status = "[$spinner] $($Label): $done/$($Items.Count)$suffix"
-        $pad = 120 - $status.Length
-        if ($pad -lt 1) { $pad = 1 }
-        Write-Host ("`r" + $status + (' ' * $pad)) -ForegroundColor Yellow -NoNewline
-        if ($done -ge $jobs.Count) { break }
-        if (([DateTime]::UtcNow - $startTime).TotalSeconds -gt $ScanTimeoutSec) { $timedOut = $true; break }
-        $tick++
-        Start-Sleep -Milliseconds 60
+
+    $getLabel = {
+        param($it)
+        $nm = $null
+        if ($it -is [System.Collections.IDictionary]) {
+            foreach ($k in @('Name','Path','FileName','FullName')) { if ($it.Contains($k) -and $it[$k]) { $nm = [string]$it[$k]; break } }
+        } else {
+            foreach ($k in @('Name','Path','FileName','FullName')) { if ($it.PSObject.Properties[$k] -and $it.$k) { $nm = [string]$it.$k; break } }
+        }
+        if (-not $nm) { $nm = [string]$it }
+        return [System.IO.Path]::GetFileName($nm)
     }
 
-    foreach ($j in $jobs) {
-        if (-not $j.Handle.IsCompleted) {
-            try { [void]$j.PS.BeginStop($null, $null) } catch { }
-            $results[$j.Index] = [PSCustomObject]@{ Failed = $true; Error = "analysis timed out after $ScanTimeoutSec s (zip bomb or oversized jar?)" }
-            continue
-        }
-        $failMsg = $null
-        try {
-            $out = $j.PS.EndInvoke($j.Handle)
-            $results[$j.Index] = $out | Select-Object -Last 1
-        } catch {
-            $failMsg = $_.Exception.Message
-            if ($_.Exception.InnerException) { $failMsg = $_.Exception.InnerException.Message }
-        }
-        if (-not $failMsg -and $null -eq $results[$j.Index] -and $j.PS.Streams.Error.Count -gt 0) {
-            $failMsg = $j.PS.Streams.Error[0].ToString()
-        }
-        if ($failMsg) {
-            $results[$j.Index] = [PSCustomObject]@{ Failed = $true; Error = $failMsg }
-        }
-        try { $j.PS.Dispose() } catch { }
+    $trunc = {
+        param([string]$s, [int]$max)
+        if ($max -lt 4) { return $s.Substring(0, [Math]::Min($s.Length, $max)) }
+        if ($s.Length -le $max) { return $s }
+        return $s.Substring(0, $max - 3) + '...'
     }
-    if (-not $timedOut) { try { $pool.Close(); $pool.Dispose() } catch { } }
 
-    Write-Host "`r$(' ' * 100)`r" -NoNewline
+    try {
+        while ($true) {
+            # Harvest completed slots and refill from queue
+            $active = 0
+            for ($w = 0; $w -lt $threads; $w++) {
+                $s = $slots[$w]
+                if ($null -ne $s -and $s.Handle.IsCompleted) {
+                    $failMsg = $null
+                    try {
+                        $out = $s.PS.EndInvoke($s.Handle)
+                        $results[$s.Index] = $out | Select-Object -Last 1
+                    } catch {
+                        $failMsg = $_.Exception.Message
+                        if ($_.Exception.InnerException) { $failMsg = $_.Exception.InnerException.Message }
+                    }
+                    if (-not $failMsg -and $null -eq $results[$s.Index] -and $s.PS.Streams.Error.Count -gt 0) {
+                        $failMsg = $s.PS.Streams.Error[0].ToString()
+                    }
+                    if ($failMsg) {
+                        $results[$s.Index] = [PSCustomObject]@{ Failed = $true; Error = $failMsg }
+                    }
+                    try { $s.PS.Dispose() } catch { }
+                    $slots[$w] = $null
+                    $done++
+                }
+                if ($null -eq $slots[$w] -and $queuePos -lt $Items.Count) {
+                    $idx = $queuePos
+                    $queuePos++
+                    $ps = [powershell]::Create()
+                    $ps.RunspacePool = $pool
+                    [void]$ps.AddScript($Worker).AddArgument($Items[$idx]).AddArgument($Shared).AddArgument($sync)
+                    $slots[$w] = @{ PS = $ps; Handle = $ps.BeginInvoke(); Index = $idx; Label = (& $getLabel $Items[$idx]) }
+                }
+                if ($null -ne $slots[$w]) { $active++ }
+            }
+
+            $sync.Done = $done
+            $spinner = $spinnerFrames[$tick % $spinnerFrames.Length]
+            $hdr = & $trunc "[$spinner] $($Label): $done/$($Items.Count) ($active active)" ($winW - 2)
+
+            if ($canCursor) {
+                try {
+                    [Console]::SetCursorPosition(0, $baseTop)
+                    Write-Host ($hdr.PadRight($winW - 1)) -ForegroundColor Yellow -NoNewline
+                    for ($w = 0; $w -lt $shownWorkers; $w++) {
+                        [Console]::SetCursorPosition(0, $baseTop + 1 + $w)
+                        $s = $slots[$w]
+                        if ($null -ne $s) {
+                            $line = & $trunc ("  T$($w + 1): $($s.Label)") ($winW - 2)
+                            Write-Host ($line.PadRight($winW - 1)) -ForegroundColor Gray -NoNewline
+                        } else {
+                            $line = "  T$($w + 1): idle"
+                            Write-Host ($line.PadRight($winW - 1)) -ForegroundColor DarkGray -NoNewline
+                        }
+                    }
+                    if ($extraRow -gt 0) {
+                        $extraActive = 0
+                        for ($w = $shownWorkers; $w -lt $threads; $w++) { if ($null -ne $slots[$w]) { $extraActive++ } }
+                        [Console]::SetCursorPosition(0, $baseTop + 1 + $shownWorkers)
+                        $line = & $trunc ("  ... +$($threads - $shownWorkers) more workers ($extraActive active)") ($winW - 2)
+                        Write-Host ($line.PadRight($winW - 1)) -ForegroundColor DarkGray -NoNewline
+                    }
+                } catch { $canCursor = $false }
+            } else {
+                Write-Host ("`r" + $hdr.PadRight($winW - 1)) -ForegroundColor Yellow -NoNewline
+            }
+
+            if ($done -ge $Items.Count) { break }
+            if (([DateTime]::UtcNow - $startTime).TotalSeconds -gt $ScanTimeoutSec) {
+                $timedOut = $true
+                for ($w = 0; $w -lt $threads; $w++) {
+                    $s = $slots[$w]
+                    if ($null -ne $s) {
+                        try { [void]$s.PS.BeginStop($null, $null) } catch { }
+                        $results[$s.Index] = [PSCustomObject]@{ Failed = $true; Error = "analysis timed out after $ScanTimeoutSec s (zip bomb or oversized jar?)" }
+                        $slots[$w] = $null
+                    }
+                }
+                while ($queuePos -lt $Items.Count) {
+                    $results[$queuePos] = [PSCustomObject]@{ Failed = $true; Error = "analysis timed out after $ScanTimeoutSec s (zip bomb or oversized jar?)" }
+                    $queuePos++
+                }
+                break
+            }
+            $tick++
+            Start-Sleep -Milliseconds 60
+        }
+    } finally {
+        if ($canCursor) {
+            try {
+                for ($r = 0; $r -lt $totalRows; $r++) {
+                    [Console]::SetCursorPosition(0, $baseTop + $r)
+                    Write-Host (' ' * ($winW - 1)) -NoNewline
+                }
+                [Console]::SetCursorPosition(0, $baseTop)
+                [Console]::CursorVisible = $true
+            } catch { }
+        } else {
+            Write-Host ("`r" + (' ' * ($winW - 1)) + "`r") -NoNewline
+        }
+        if (-not $timedOut) { try { $pool.Close(); $pool.Dispose() } catch { } }
+    }
     return ,$results
 }
 
@@ -3603,7 +3968,16 @@ function Invoke-JarPipeline {
         $flagged = $false
         $m = $r.Mod
         if ($m -and ($m.Patterns.Count -gt 0 -or $m.Strings.Count -gt 0 -or $m.Fullwidth.Count -gt 0)) {
-            $Set.Susp.Add([PSCustomObject]@{ FileName = $name; Patterns = $m.Patterns; Strings = $m.Strings; Fullwidth = $m.Fullwidth })
+            $Set.Susp.Add([PSCustomObject]@{
+                FileName           = $name
+                FilePath           = $name
+                Patterns           = $m.Patterns
+                Strings            = $m.Strings
+                Fullwidth          = $m.Fullwidth
+                PatternLocations   = $m.PatternLocations
+                StringLocations    = $m.StringLocations
+                FullwidthLocations = $m.FullwidthLocations
+            })
             $flagged = $true
         }
         $bf = @($r.Bypass)
@@ -3795,6 +4169,16 @@ function Write-FlagList {
     Write-Divider
 }
 
+function Format-MatchLocations {
+    param($LocMap, [string]$Key, [int]$Max = 3)
+    if (-not $LocMap -or -not $LocMap.ContainsKey($Key)) { return "" }
+    $locs = @($LocMap[$Key])
+    if ($locs.Count -eq 0) { return "" }
+    $shown = (@($locs | Select-Object -First $Max) -join ', ')
+    if ($locs.Count -gt $Max) { $shown += " (+$($locs.Count - $Max) more)" }
+    return (Format-Safe $shown)
+}
+
 function Write-SuspiciousCard {
     param($Mod)
 
@@ -3803,7 +4187,13 @@ function Write-SuspiciousCard {
     if ($Mod.Patterns.Count -gt 0) {
         Write-Host "    PATTERNS" -ForegroundColor DarkGray
         foreach ($p in ($Mod.Patterns | Sort-Object)) {
-            Write-Host "      $p" -ForegroundColor Red
+            $loc = Format-MatchLocations -LocMap $Mod.PatternLocations -Key $p -Max 3
+            if ($loc) {
+                Write-Host "      $p" -ForegroundColor Red -NoNewline
+                Write-Host "  ($loc)" -ForegroundColor DarkGray
+            } else {
+                Write-Host "      $p" -ForegroundColor Red
+            }
         }
         Write-Host ""
     }
@@ -3812,7 +4202,13 @@ function Write-SuspiciousCard {
     if ($uniqueStrings.Count -gt 0) {
         Write-Host "    STRINGS" -ForegroundColor DarkGray
         foreach ($s in $uniqueStrings) {
-            Write-Host "      $s" -ForegroundColor DarkYellow
+            $loc = Format-MatchLocations -LocMap $Mod.StringLocations -Key $s -Max 3
+            if ($loc) {
+                Write-Host "      $s" -ForegroundColor DarkYellow -NoNewline
+                Write-Host "  ($loc)" -ForegroundColor DarkGray
+            } else {
+                Write-Host "      $s" -ForegroundColor DarkYellow
+            }
         }
         Write-Host ""
     }
@@ -3820,7 +4216,13 @@ function Write-SuspiciousCard {
     if ($Mod.Fullwidth -and $Mod.Fullwidth.Count -gt 0) {
         Write-Host "    FULLWIDTH UNICODE" -ForegroundColor DarkGray
         foreach ($fw in ($Mod.Fullwidth | Sort-Object)) {
-            Write-Host "      FULLWIDTH: $fw" -ForegroundColor Cyan
+            $loc = Format-MatchLocations -LocMap $Mod.FullwidthLocations -Key $fw -Max 3
+            if ($loc) {
+                Write-Host "      FULLWIDTH: $fw" -ForegroundColor Cyan -NoNewline
+                Write-Host "  ($loc)" -ForegroundColor DarkGray
+            } else {
+                Write-Host "      FULLWIDTH: $fw" -ForegroundColor Cyan
+            }
         }
         Write-Host ""
     }
@@ -3975,14 +4377,18 @@ Write-Host "🔍 Pass 1 — Hash verification (Modrinth + Megabase)..." -Foregro
 
 $hashes = @{}
 $idx = 0
+$hashW = 120
+try { $hashW = [Math]::Max(40, $Host.UI.RawUI.WindowSize.Width) } catch { }
 foreach ($jar in $jarFiles) {
     $idx++
     $spinner = $spinnerFrames[$idx % $spinnerFrames.Length]
     $showName = if ($script:scanMode -eq 'system' -or $script:scanMode -eq 'launchers') { Get-FullDisplay -Path $jar.FullName -Name $jar.Name } else { $jar.Name }
-    Write-Host "`r[$spinner] Hashing: $idx/$totalFiles - $showName" -ForegroundColor Yellow -NoNewline
+    $hLine = "[$spinner] Hashing: $idx/$totalFiles - $showName"
+    if ($hLine.Length -gt ($hashW - 2)) { $hLine = $hLine.Substring(0, $hashW - 5) + '...' }
+    Write-Host ("`r" + $hLine.PadRight($hashW - 1)) -ForegroundColor Yellow -NoNewline
     $hashes[$jar.FullName] = Get-FileSHA1 -Path $jar.FullName
 }
-Write-Host "`r$(' ' * 100)`r" -NoNewline
+Write-Host ("`r" + (' ' * ($hashW - 1)) + "`r") -NoNewline
 
 # Dedupe only for system/launcher scans (custom scope preserves previous behavior).
 if ($script:scanMode -eq 'system' -or $script:scanMode -eq 'launchers') {
@@ -4121,10 +4527,14 @@ for ($ri = 0; $ri -lt $scanItems.Count; $ri++) {
     $result = $r.Mod
     if ($result -and ($result.Patterns.Count -gt 0 -or $result.Strings.Count -gt 0 -or $result.Fullwidth.Count -gt 0)) {
         $suspiciousMods.Add([PSCustomObject]@{
-            FileName  = $rel
-            Patterns  = $result.Patterns
-            Strings   = $result.Strings
-            Fullwidth = $result.Fullwidth
+            FileName           = $rel
+            FilePath           = $path
+            Patterns           = $result.Patterns
+            Strings            = $result.Strings
+            Fullwidth          = $result.Fullwidth
+            PatternLocations   = $result.PatternLocations
+            StringLocations    = $result.StringLocations
+            FullwidthLocations = $result.FullwidthLocations
         })
         $flaggedNow = $true
     }
@@ -4402,9 +4812,18 @@ try {
         foreach ($mod in $suspiciousMods) {
             $null = $lines.Add("! $(Get-FullDisplay -Path $mod.FilePath -Name $mod.FileName)")
             foreach ($extra in (Get-ExtraPaths -Path $mod.FilePath)) { $null = $lines.Add("  ↳ $(Get-FullDisplayForPath -Path $extra)") }
-            foreach ($p in @($mod.Patterns | Sort-Object -Unique)) { $null = $lines.Add("  Pattern: $p") }
-            foreach ($s in @($mod.Strings  | Sort-Object -Unique)) { $null = $lines.Add("  String:  $s") }
-            foreach ($f in @($mod.Fullwidth | Sort-Object -Unique)) { $null = $lines.Add("  Fullwidth: $f") }
+            foreach ($p in @($mod.Patterns | Sort-Object -Unique)) {
+                $loc = Format-MatchLocations -LocMap $mod.PatternLocations -Key $p -Max 5
+                $null = $lines.Add($(if ($loc) { "  Pattern: $p  [$loc]" } else { "  Pattern: $p" }))
+            }
+            foreach ($s in @($mod.Strings  | Sort-Object -Unique)) {
+                $loc = Format-MatchLocations -LocMap $mod.StringLocations -Key $s -Max 5
+                $null = $lines.Add($(if ($loc) { "  String:  $s  [$loc]" } else { "  String:  $s" }))
+            }
+            foreach ($f in @($mod.Fullwidth | Sort-Object -Unique)) {
+                $loc = Format-MatchLocations -LocMap $mod.FullwidthLocations -Key $f -Max 5
+                $null = $lines.Add($(if ($loc) { "  Fullwidth: $f  [$loc]" } else { "  Fullwidth: $f" }))
+            }
         }
     }
     if ($bypassMods.Count -gt 0) {
