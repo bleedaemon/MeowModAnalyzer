@@ -61,6 +61,8 @@ import platform
 import plistlib
 import re
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import tarfile
@@ -186,6 +188,10 @@ SKIP_DIR_NAMES = {
     ".git", ".svn", ".hg", "node_modules", "__pycache__", ".cache", ".gradle", ".m2", "loom-cache",
     "proc", "sys", "dev", "run", "usr", "lib", "lib32", "lib64", "bin", "sbin", "etc", "boot", "var", "nix", "snap",
     "libraries", "versions", "runtime", "jre", "jdk", "processedMods", "assets", "natives",
+    "crash_assistant", ".connector", "MODPACK_AUTO_BACKUP", "remapped_mods", "remappedJars",
+    ".jdks", ".sdkman", ".android", ".coursier", ".ivy2", ".sbt", ".p2",
+    ".vscode", ".idea", ".rustup", ".cargo", ".npm", ".pnpm-store", ".yarn", ".nvm", ".pyenv", ".rbenv",
+    "JetBrains", "AndroidStudio",
     "System Volume Information", "Windows", "Program Files", "Program Files (x86)",
     "ProgramData", "Windows.old", "Recovery", "PerfLogs",
 }
@@ -1282,10 +1288,19 @@ def join_first(items: List[str], n: int = 3) -> str:
     return s
 
 
+_NON_JAR_SIDECAR_RE = re.compile(
+    r"\.jar(?:\.[^./\\]+)*\.(?:json|trashinfo|log|meta|metadata|input|sha1|sha256|sha512|md5|asc|sig|index|lock|lck|toml|xml|cfg|properties|ini|ya?ml)$",
+    re.IGNORECASE,
+)
+
+
 def test_jar_candidate(name: str) -> bool:
     if not name or not name.strip():
         return False
-    # Accept .jar as an extension segment (e.g. example.jar.disabled), not plain .zip archives.
+    # Accept .jar as an extension segment (e.g. example.jar.disabled), not plain .zip archives
+    # or non-JAR sidecar/metadata/log/checksum files (e.g. .jar.mod_data.json, .jar.trashinfo, .jar.input).
+    if _NON_JAR_SIDECAR_RE.search(name):
+        return False
     return bool(re.search(r"\.jar(?:\.[^./\\]+)*$", name, re.IGNORECASE))
 
 
@@ -2031,8 +2046,15 @@ _SKIP_JAR_PATTERNS = (
     "jna*.jar*", "joml*.jar*", "oshi*.jar*", "text2speech*.jar*",
     "gradle-wrapper*.jar*", "remapped.*.jar*", "remapped-*.jar*",
 )
-_SKIP_PATH_RE1 = re.compile(r"(^|[/\\])\.fabric[/\\]processedmods([/\\]|$)", re.IGNORECASE)
-_SKIP_PATH_RE2 = re.compile(r"[/\\](libraries|versions|runtime|jre|jdk|\.gradle|\.m2|loom-cache)[/\\]", re.IGNORECASE)
+_SKIP_PATH_RE1 = re.compile(r"(^|[/\\])\.fabric[/\\](processedmods|remappedjars)([/\\]|$)", re.IGNORECASE)
+_SKIP_PATH_RE2 = re.compile(
+    r"[/\\](libraries|versions|runtime|jre|jdk|\.gradle|\.m2|loom-cache|"
+    r"crash_assistant|\.connector|modpack_auto_backup|remapped_mods|remappedjars|"
+    r"\.jdks|\.sdkman|\.android|\.coursier|\.ivy2|\.sbt|\.p2|"
+    r"jetbrains|androidstudio)[/\\]|"
+    r"[/\\](trash[/\\]info|\.tlauncher[/\\]starter[/\\](dependencies|cache)|zed[/\\]extensions[/\\]work)[/\\]",
+    re.IGNORECASE,
+)
 
 
 CUSTOM_VISUALS_PATH_RE = re.compile(
@@ -2056,9 +2078,9 @@ def test_skip_jar_path(path: str) -> bool:
 
 def test_skip_archive_entry(entry: str) -> bool:
     e = entry.replace("\\", "/").lower()
-    if re.search(r"(^|/)(libraries|versions|runtime|jre|jdk|loom-cache)(/|$)", e):
+    if re.search(r"(^|/)(libraries|versions|runtime|jre|jdk|loom-cache|crash_assistant|\.connector|modpack_auto_backup|remapped_mods|remappedjars)(/|$)", e):
         return True
-    if re.search(r"(^|/)\.fabric/processedmods(/|$)", e):
+    if re.search(r"(^|/)\.fabric/(processedmods|remappedjars)(/|$)", e):
         return True
     return False
 
@@ -2577,65 +2599,190 @@ def get_modrinth_user_project_ids(user: str) -> Set[str]:
     return ids
 
 
-def _megabase_lookup_one(item: Dict[str, str]) -> Optional[Dict[str, Any]]:
+_MEGABASE_DISABLED: bool = False
+_MEGABASE_SKIP_REASON: str = ""
+_MEGABASE_FAIL_THRESHOLD: int = 3
+
+
+def _megabase_classify_error(exc: Exception) -> Tuple[bool, str]:
+    """Return (counts_as_outage, short_reason) for a Megabase lookup exception."""
+    if isinstance(exc, urllib.error.HTTPError):
+        code = exc.code
+        if code == 404:
+            return False, ""
+        if code == 403:
+            return True, "HTTP 403 blocked"
+        if code == 429:
+            return True, "HTTP 429 rate limited"
+        if code == 451:
+            return True, "HTTP 451 blocked"
+        if code == 408:
+            return True, "HTTP 408 timed out"
+        if code in (401, 407):
+            return True, f"HTTP {code} blocked"
+        if code >= 500:
+            return True, f"HTTP {code} server error"
+        return False, ""
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return True, "timed out"
+    if isinstance(exc, ssl.SSLError):
+        return True, "TLS/SSL error"
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, (TimeoutError, socket.timeout)) or "timed out" in str(reason).lower():
+            return True, "timed out"
+        if isinstance(reason, ssl.SSLError):
+            return True, "TLS/SSL error"
+        if isinstance(reason, socket.gaierror):
+            return True, "DNS lookup failed"
+        return True, "connection failed"
+    if isinstance(exc, (json.JSONDecodeError, ValueError)):
+        return True, "invalid/non-JSON response"
+    if isinstance(exc, OSError):
+        if "timed out" in str(exc).lower():
+            return True, "timed out"
+        return True, "network error"
+    return True, type(exc).__name__
+
+
+def _megabase_lookup_one(item: Dict[str, str]) -> Tuple[str, Optional[Dict[str, Any]], str]:
+    """Return (status, data, reason) where status is 'ok', 'fail', or 'ignored'."""
     try:
         r = _http_json(
             f"https://megabase.vercel.app/api/query?hash={item['Hash']}",
             headers={"User-Agent": "MeowModAnalyzer/3.0"}, timeout=10
         )
-        if isinstance(r, dict) and not r.get("error"):
-            return r.get("data")
-    except Exception:
-        pass
-    return None
+        if not isinstance(r, dict):
+            return "fail", None, "invalid/non-JSON response"
+        if not r.get("error"):
+            return "ok", r.get("data"), ""
+        return "ok", None, ""
+    except Exception as exc:
+        is_outage, reason = _megabase_classify_error(exc)
+        if is_outage:
+            return "fail", None, reason
+        return "ok", None, ""
 
 
 def run_megabase_parallel(items: List[Dict[str, str]], threads: int) -> List[Optional[Dict[str, Any]]]:
+    global _MEGABASE_DISABLED, _MEGABASE_SKIP_REASON
     n = len(items)
     if n == 0:
         return []
     results: List[Optional[Dict[str, Any]]] = [None] * n
+
+    if _MEGABASE_DISABLED:
+        why = f" ({_MEGABASE_SKIP_REASON})" if _MEGABASE_SKIP_REASON else ""
+        write_host(f"   ⏭️  Skipping Megabase lookup{why}", "DarkYellow")
+        return results
+
     max_workers = max(1, min(64, threads))
+    consecutive_failures = 0
+    tripped = False
+    skip_reason = ""
+    skipped = 0
 
     if max_workers <= 1 or n <= 1:
         for i, it in enumerate(items):
             sp = SPINNER_FRAMES[i % len(SPINNER_FRAMES)]
             name = os.path.basename(it["Path"])
             write_status_line(f"[{sp}] Megabase lookup: {i + 1}/{n} {name}", "Yellow")
-            results[i] = _megabase_lookup_one(it)
+            status, data, reason = _megabase_lookup_one(it)
+            if status == "ok":
+                results[i] = data
+                consecutive_failures = 0
+            else:
+                consecutive_failures += 1
+                skip_reason = reason or skip_reason or "unreachable"
+                if consecutive_failures >= _MEGABASE_FAIL_THRESHOLD:
+                    tripped = True
+                    skipped = n - (i + 1)
+                    break
         clear_status_line()
+        if tripped:
+            _MEGABASE_DISABLED = True
+            _MEGABASE_SKIP_REASON = skip_reason
+            if skipped > 0:
+                write_host(f"   ⏭️  Megabase unavailable ({skip_reason}) — skipped {skipped} remaining lookup(s)", "DarkYellow")
+            else:
+                write_host(f"   ⏭️  Megabase unavailable ({skip_reason}) — disabled for remaining passes", "DarkYellow")
         return results
 
     done_count = 0
     cur_item = ""
     lock = threading.Lock()
+    abort_event = threading.Event()
+    next_idx = 0
 
-    def _task(idx: int, it: Dict[str, str]) -> Tuple[int, Optional[Dict[str, Any]]]:
+    def _task(idx: int, it: Dict[str, str]) -> Tuple[int, str, Optional[Dict[str, Any]], str]:
         nonlocal cur_item
+        if abort_event.is_set():
+            return idx, "aborted", None, ""
         with lock:
             cur_item = os.path.basename(it["Path"])
-        return idx, _megabase_lookup_one(it)
+        status, data, reason = _megabase_lookup_one(it)
+        return idx, status, data, reason
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
-        futs = [ex.submit(_task, i, it) for i, it in enumerate(items)]
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+    pending: Set[concurrent.futures.Future] = set()
+    try:
+        while next_idx < n and len(pending) < max_workers:
+            pending.add(ex.submit(_task, next_idx, items[next_idx]))
+            next_idx += 1
+
         tick = 0
-        pending = set(futs)
         while pending:
             done_now, pending = concurrent.futures.wait(pending, timeout=0.06)
             for f in done_now:
                 try:
-                    idx, val = f.result()
-                    results[idx] = val
+                    idx, status, val, reason = f.result()
+                    if status == "ok":
+                        results[idx] = val
+                        consecutive_failures = 0
+                    elif status == "fail":
+                        consecutive_failures += 1
+                        skip_reason = reason or skip_reason or "unreachable"
+                        if consecutive_failures >= _MEGABASE_FAIL_THRESHOLD and not tripped:
+                            tripped = True
+                            abort_event.set()
                 except Exception:
                     pass
                 done_count += 1
+
+            if tripped:
+                skipped = n - next_idx
+                for f in list(pending):
+                    if f.cancel():
+                        pending.discard(f)
+                        skipped += 1
+                break
+
+            while next_idx < n and len(pending) < max_workers and not tripped:
+                pending.add(ex.submit(_task, next_idx, items[next_idx]))
+                next_idx += 1
+
             sp = SPINNER_FRAMES[tick % len(SPINNER_FRAMES)]
             with lock:
                 suf = f"  {cur_item}" if cur_item else ""
             write_status_line(f"[{sp}] Megabase lookup: {done_count}/{n}{suf}", "Yellow")
             tick += 1
+    finally:
+        if tripped:
+            if sys.version_info >= (3, 9):
+                ex.shutdown(wait=False, cancel_futures=True)
+            else:
+                ex.shutdown(wait=False)
+        else:
+            ex.shutdown(wait=True)
 
     clear_status_line()
+    if tripped:
+        _MEGABASE_DISABLED = True
+        _MEGABASE_SKIP_REASON = skip_reason
+        if skipped > 0:
+            write_host(f"   ⏭️  Megabase unavailable ({skip_reason}) — skipped {skipped} remaining lookup(s)", "DarkYellow")
+        else:
+            write_host(f"   ⏭️  Megabase unavailable ({skip_reason}) — disabled for remaining passes", "DarkYellow")
     return results
 
 
@@ -3583,9 +3730,11 @@ BLACKLISTED_MOD_RULES: List[Tuple[str, Tuple[str, ...]]] = [
     ("Mouse Tweaks", ("mouse-tweaks", "mousetweaks")),
     ("InvMove", ("invmove", "inv-move")),
     ("ItemSwapper", ("itemswapper", "item-swapper")),
+    ("ItemSwapX", ("itemswapx", "item-swap-x", "itemswap-x")),
+    ("Swap Helper", ("swap-helper", "swaphelper")),
     ("AutoSwitch", ("autoswitch", "auto-switch")),
     ("BetterPvP", ("better-pvp", "betterpvp", "xaerobetterpvp", "xaeros-better-pvp")),
-    ("ClickCrystals", ("clickcrystals", "click-crystals")),
+    ("ClickCrystals", ("clickcrystals", "click-crystals", "clickcrystal", "click-crystal")),
     ("Tweaks", (
         "inventory-tweaks", "inventorytweaks", "inventorytweak",
         "inventory-control-tweaks", "inventory-profiles-next",
@@ -3595,6 +3744,27 @@ BLACKLISTED_MOD_RULES: List[Tuple[str, Tuple[str, ...]]] = [
     ("SnapTap", ("snaptap", "snap-tap", "snaptapmod", "snappytappy")),
     ("AutoAttack", ("auto-attack", "autoattack")),
     ("AutoClicker", ("auto-clicker", "autoclicker", "r8axuw4u")),
+    ("AutoTotem", ("autototem", "auto-totem")),
+    ("Optimal Aim", ("optimal-aim", "optimalaim")),
+    ("ElytraSwap", ("elytraswap", "elytra-swap")),
+    ("ElytraMace", ("elytramace", "elytra-mace")),
+    ("MaceCore", ("macecore", "mace-core")),
+    ("Mace Attack Assistance", ("mace-attack-assistance", "maceattackassistance", "mace-assist", "maceassist")),
+    ("PearlDetector", ("pearldetector", "pearl-detector")),
+    ("Accurate Block Placement", ("accurate-block-placement", "accurateblockplacement", "accurate-block-placement-reborn", "accurateblockplacementreborn")),
+    ("SmartBlockPlacement", ("smartblockplacement", "smart-block-placement")),
+    ("Fast Block Placement", ("fastblockplacement", "fast-block-placement")),
+    ("Crystal Switcher", ("crystal-switcher", "crystalswitcher")),
+    ("Shikaru's Crystal Optimizer", ("shikarucrystaloptimizer", "shikaruscrystaloptimizer", "shikaru-crystal-optimizer", "shikaruco")),
+    ("Walksy Crystal Optimizer", ("walksycrystaloptimizer", "walksy-crystal-optimizer", "walksycrystaloptimizermod")),
+    ("lwfh Airplace", ("lwfh-airplace", "lwfhairplace", "airplace")),
+    ("Vixsl's Ancient Side Crystals", ("ancient-side-crystals", "ancientsidecrystals", "vixsl")),
+    ("Hazel Crystal Optimizer (HCO)", ("hazel-crystal-optimizer", "hazelcrystaloptimizer", "hazeloptimizer", "hazel-optimizer")),
+    ("Crystal Macro Mod", ("crystal-macro", "crystalmacro")),
+    ("Auto Anchor Optimizer", ("auto-anchor-optimizer", "autoanchoroptimizer", "anchor-optimizer", "anchoroptimizer")),
+    ("CrystalCore", ("crystalcore", "crystal-core")),
+    ("FilterKeys", ("filterkeys", "filter-keys")),
+    ("Ghast", ("ghast-client", "ghastclient", "ghast-mod", "ghastmod")),
     ("Soup Visuals", ("soup-visual", "soup-visuals", "soupvisual", "soupvisuals", "soupapi", "soup-api", "qfosdn7t")),
     ("Enough Visuals", ("enough-visuals", "enoughvisuals", "5otnefmh")),
     ("PulseVisuals", ("pulsevisuals", "pulse-visuals", "pulsevisual")),
@@ -3605,6 +3775,10 @@ BLACKLISTED_MOD_RULES: List[Tuple[str, Tuple[str, ...]]] = [
         "nightvisuals", "catvisuals", "deltavisuals", "vortexvisuals", "zovvisuals",
         "rockstarvisuals", "nursultanvisuals", "celestialvisuals", "wexsidevisuals", "richvisuals",
     )),
+]
+BLACKLISTED_EXACT_SHORT_RULES: List[Tuple[str, Tuple[str, ...]]] = [
+    ("Ghast", ("ghast",)),
+    ("Hazel Crystal Optimizer (HCO)", ("hco",)),
 ]
 VISUALS_SAFE_EXCLUSIONS = (
     "visual-workbench", "visualworkbench", "visual-overhaul",
@@ -3675,6 +3849,18 @@ def get_blacklist_reasons(
                 break
 
     all_check = [v for v in ([slug, mod_name] + list(mod_ids or []) + ([os.path.basename(file_path)] if file_path else [])) if v]
+    base_low = os.path.basename(file_path).lower() if file_path else ""
+    for rule_name, short_keys in BLACKLISTED_EXACT_SHORT_RULES:
+        for sk in short_keys:
+            if any(re.sub(r"[^a-z0-9]", "", t) == sk for t in id_tokens):
+                add_reason(f"{rule_name} — restricted mod (matched id/slug: {sk})")
+                break
+            if (mod_name and mod_name.strip().lower() == sk) or (
+                base_low and re.match(rf"^{re.escape(sk)}(?:[-_.\s\d]|$)", base_low)
+            ):
+                add_reason(f"{rule_name} — restricted mod (matched: {sk})")
+                break
+
     is_safe_visual = any(
         ex in re.sub(r"[^a-z0-9\-]", "", str(v).lower())
         for v in all_check for ex in VISUALS_SAFE_EXCLUSIONS

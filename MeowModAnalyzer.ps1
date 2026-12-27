@@ -1389,6 +1389,10 @@ $script:SkipDirNames = @(
     '.git','.svn','.hg','node_modules','__pycache__','.cache','.gradle','.m2','loom-cache',
     'proc','sys','dev','run','usr','lib','lib32','lib64','bin','sbin','etc','boot','var','nix','snap',
     'libraries','versions','runtime','jre','jdk','processedMods','assets','natives',
+    'crash_assistant','.connector','MODPACK_AUTO_BACKUP','remapped_mods','remappedJars',
+    '.jdks','.sdkman','.android','.coursier','.ivy2','.sbt','.p2',
+    '.vscode','.idea','.rustup','.cargo','.npm','.pnpm-store','.yarn','.nvm','.pyenv','.rbenv',
+    'JetBrains','AndroidStudio',
     'System Volume Information','Windows','Program Files','Program Files (x86)',
     'ProgramData','Windows.old','Recovery','PerfLogs'
 )
@@ -1462,7 +1466,11 @@ function Get-DefaultCustomPath {
 function Test-JarCandidate {
     param([string]$Name)
     if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
-    # Accept .jar as an extension segment (e.g. example.jar.disabled), not plain .zip archives.
+    # Accept .jar as an extension segment (e.g. example.jar.disabled), not plain .zip archives
+    # or non-JAR sidecar/metadata/log/checksum files (e.g. .jar.mod_data.json, .jar.trashinfo, .jar.input).
+    if ($Name -match '(?i)\.jar(?:\.[^.\\/]+)*\.(?:json|trashinfo|log|meta|metadata|input|sha1|sha256|sha512|md5|asc|sig|index|lock|lck|toml|xml|cfg|properties|ini|ya?ml)$') {
+        return $false
+    }
     return ($Name -match '(?i)\.jar(?:\.[^.\\/]+)*$')
 }
 
@@ -1473,8 +1481,9 @@ function Test-SkipJarPath {
     $p = $Path -replace '/','\'
     $lp = $p.ToLowerInvariant()
     if ($lp -match $script:CustomVisualsPathRegex) { return $false }
-    if ($lp -match '(^|\\)\.fabric\\processedmods(\\|$)') { return $true }
-    if ($lp -match '\\(libraries|versions|runtime|jre|jdk|\.gradle|\.m2|loom-cache)\\') { return $true }
+    if ($lp -match '(^|\\)\.fabric\\(processedmods|remappedjars)(\\|$)') { return $true }
+    if ($lp -match '\\(libraries|versions|runtime|jre|jdk|\.gradle|\.m2|loom-cache|crash_assistant|\.connector|modpack_auto_backup|remapped_mods|remappedjars|\.jdks|\.sdkman|\.android|\.coursier|\.ivy2|\.sbt|\.p2|jetbrains|androidstudio)\\') { return $true }
+    if ($lp -match '\\(trash\\info|\.tlauncher\\starter\\(dependencies|cache)|zed\\extensions\\work)\\') { return $true }
 
     $name = [System.IO.Path]::GetFileName($Path).ToLowerInvariant()
     foreach ($pat in @('minecraft*.jar*','forge-*.jar*','neoforge-*.jar*','fabric-loader*.jar*','quilt-loader*.jar*',
@@ -1621,8 +1630,8 @@ function Get-SystemRoots {
 function Test-SkipArchiveEntry {
     param([string]$Entry)
     $e = ($Entry -replace '/','\').ToLowerInvariant()
-    if ($e -match '(^|\\)(libraries|versions|runtime|jre|jdk|loom-cache)(\\|$)') { return $true }
-    if ($e -match '(^|\\)\.fabric\\processedmods(\\|$)') { return $true }
+    if ($e -match '(^|\\)(libraries|versions|runtime|jre|jdk|loom-cache|crash_assistant|\.connector|modpack_auto_backup|remapped_mods|remappedjars)(\\|$)') { return $true }
+    if ($e -match '(^|\\)\.fabric\\(processedmods|remappedjars)(\\|$)') { return $true }
     return $false
 }
 
@@ -2644,7 +2653,8 @@ function Invoke-Parallel {
         [object[]]$Items,
         [scriptblock]$Worker,
         $Shared,
-        [string]$Label = "Working"
+        [string]$Label = "Working",
+        [hashtable]$AbortState = $null
     )
 
     $results = New-Object object[] $Items.Count
@@ -2659,6 +2669,10 @@ function Invoke-Parallel {
         $sync.Index = 0
         $startTime = [DateTime]::UtcNow
         for ($i = 0; $i -lt $Items.Count; $i++) {
+            if ($AbortState -and $AbortState.Disabled) {
+                $AbortState.Skipped = $Items.Count - $i
+                break
+            }
             $sync.Done = $i
             $sync.Index = $i + 1
             $item = $Items[$i]
@@ -2758,7 +2772,7 @@ function Invoke-Parallel {
                     $slots[$w] = $null
                     $done++
                 }
-                if ($null -eq $slots[$w] -and $queuePos -lt $Items.Count) {
+                if ($null -eq $slots[$w] -and $queuePos -lt $Items.Count -and -not ($AbortState -and $AbortState.Disabled)) {
                     $idx = $queuePos
                     $queuePos++
                     $ps = [powershell]::Create()
@@ -2767,6 +2781,19 @@ function Invoke-Parallel {
                     $slots[$w] = @{ PS = $ps; Handle = $ps.BeginInvoke(); Index = $idx; Label = (& $getLabel $Items[$idx]) }
                 }
                 if ($null -ne $slots[$w]) { $active++ }
+            }
+
+            if ($AbortState -and $AbortState.Disabled) {
+                $timedOut = $true
+                $AbortState.Skipped = $Items.Count - $queuePos
+                for ($sw = 0; $sw -lt $threads; $sw++) {
+                    $ss = $slots[$sw]
+                    if ($null -ne $ss) {
+                        try { [void]$ss.PS.BeginStop($null, $null) } catch { }
+                        $slots[$sw] = $null
+                    }
+                }
+                break
             }
 
             $sync.Done = $done
@@ -2896,14 +2923,111 @@ function Invoke-ScanParallel {
     return ,$results
 }
 
+$script:MegabaseDisabled = $false
+$script:MegabaseSkipReason = ''
+$script:MegabaseFailThreshold = 3
+
 $megaWorker = {
     param($item, $shared, $sync)
+    if ($shared -and $shared.Disabled) { return $null }
+    $recordOk = {
+        if ($shared) {
+            [System.Threading.Monitor]::Enter($shared.SyncRoot)
+            try { $shared.ConsecutiveFailures = 0 } finally { [System.Threading.Monitor]::Exit($shared.SyncRoot) }
+        }
+    }
+    $recordFail = {
+        param([string]$reason)
+        if ($shared) {
+            [System.Threading.Monitor]::Enter($shared.SyncRoot)
+            try {
+                $shared.ConsecutiveFailures = [int]$shared.ConsecutiveFailures + 1
+                if ($reason) { $shared.Reason = $reason }
+                if ($shared.ConsecutiveFailures -ge [int]$shared.Threshold) { $shared.Disabled = $true }
+            } finally {
+                [System.Threading.Monitor]::Exit($shared.SyncRoot)
+            }
+        }
+    }
     try {
         if ($sync) { $sync.Index = [int]$sync.Index + 1; $sync.Item = [System.IO.Path]::GetFileName([string]$item.Path) }
         $r = Invoke-RestMethod -Uri "https://megabase.vercel.app/api/query?hash=$($item.Hash)" -Method Get -UseBasicParsing -TimeoutSec 10 -ErrorAction Stop
+        if ($null -eq $r -or $r -is [string]) {
+            & $recordFail 'invalid/non-JSON response'
+            return $null
+        }
+        & $recordOk
         if (-not $r.error) { return $r.data }
-    } catch { }
+        return $null
+    } catch {
+        $ex = $_.Exception
+        if ($ex -and $ex.InnerException -and -not ($ex -is [System.Net.WebException])) {
+            $ex = $ex.InnerException
+        }
+        $isOutage = $true
+        $reason = 'unreachable'
+        if ($ex -is [System.Net.WebException]) {
+            if ($null -ne $ex.Response) {
+                $code = 0
+                try { $code = [int]$ex.Response.StatusCode } catch { }
+                try { $ex.Response.Close() } catch { }
+                if ($code -eq 404) { $isOutage = $false }
+                elseif ($code -eq 403) { $reason = 'HTTP 403 blocked' }
+                elseif ($code -eq 429) { $reason = 'HTTP 429 rate limited' }
+                elseif ($code -eq 451) { $reason = 'HTTP 451 blocked' }
+                elseif ($code -eq 408) { $reason = 'HTTP 408 timed out' }
+                elseif ($code -eq 401 -or $code -eq 407) { $reason = "HTTP $code blocked" }
+                elseif ($code -ge 500) { $reason = "HTTP $code server error" }
+                else { $isOutage = $false }
+            } else {
+                $st = [string]$ex.Status
+                if ($st -eq 'Timeout') { $reason = 'timed out' }
+                elseif ($st -eq 'NameResolutionFailure') { $reason = 'DNS lookup failed' }
+                elseif ($st -eq 'TrustFailure' -or $st -eq 'SecureChannelFailure') { $reason = 'TLS/SSL error' }
+                else { $reason = 'connection failed' }
+            }
+        } elseif ($ex -is [System.TimeoutException]) {
+            $reason = 'timed out'
+        } elseif ($ex -is [System.ArgumentException]) {
+            $reason = 'invalid/non-JSON response'
+        } elseif ($ex -and ([string]$ex.Message -match 'timed out|timeout')) {
+            $reason = 'timed out'
+        } else {
+            $reason = 'network error'
+        }
+        if ($isOutage) { & $recordFail $reason } else { & $recordOk }
+    }
     return $null
+}
+
+function Invoke-MegabaseLookup {
+    param([object[]]$Items)
+    $megaByPath = @{}
+    if (-not $Items -or $Items.Count -eq 0) { return $megaByPath }
+    if ($script:MegabaseDisabled) {
+        $why = if ($script:MegabaseSkipReason) { " ($($script:MegabaseSkipReason))" } else { '' }
+        Write-Host "   ⏭️  Skipping Megabase lookup$why" -ForegroundColor DarkYellow
+        return $megaByPath
+    }
+    $megaState = [hashtable]::Synchronized(@{
+        ConsecutiveFailures = 0
+        Disabled            = $false
+        Reason              = ''
+        Threshold           = $script:MegabaseFailThreshold
+        Skipped             = 0
+    })
+    $megaResults = Invoke-Parallel -Items $Items -Worker $megaWorker -Shared $megaState -Label "Megabase lookup" -AbortState $megaState
+    if ($megaState.Disabled) {
+        $script:MegabaseDisabled = $true
+        $script:MegabaseSkipReason = if ($megaState.Reason) { [string]$megaState.Reason } else { 'unreachable' }
+        if ([int]$megaState.Skipped -gt 0) {
+            Write-Host "   ⏭️  Megabase unavailable ($($script:MegabaseSkipReason)) — skipped $($megaState.Skipped) remaining lookup(s)" -ForegroundColor DarkYellow
+        } else {
+            Write-Host "   ⏭️  Megabase unavailable ($($script:MegabaseSkipReason)) — disabled for remaining passes" -ForegroundColor DarkYellow
+        }
+    }
+    for ($i = 0; $i -lt $Items.Count; $i++) { $megaByPath[$Items[$i].Path] = $megaResults[$i] }
+    return $megaByPath
 }
 
 function Get-FileSHA1 {
@@ -3914,27 +4038,54 @@ function Write-VerifiedLine {
     Write-Divider
 }
 $script:BlacklistedModRules = @(
-    @{ Name = "Tweakeroo";         Keys = @("tweakeroo") }
-    @{ Name = "TweakerMore";       Keys = @("tweakermore") }
-    @{ Name = "Item Scroller";     Keys = @("item-scroller","itemscroller") }
-    @{ Name = "Mouse Tweaks";      Keys = @("mouse-tweaks","mousetweaks") }
-    @{ Name = "InvMove";           Keys = @("invmove","inv-move") }
-    @{ Name = "ItemSwapper";       Keys = @("itemswapper","item-swapper") }
-    @{ Name = "AutoSwitch";        Keys = @("autoswitch","auto-switch") }
-    @{ Name = "BetterPvP";         Keys = @("better-pvp","betterpvp","xaerobetterpvp","xaeros-better-pvp") }
-    @{ Name = "ClickCrystals";     Keys = @("clickcrystals","click-crystals") }
-    @{ Name = "Tweaks";            Keys = @("inventory-tweaks","inventorytweaks","inventorytweak","inventory-control-tweaks","inventory-profiles-next","client-tweaks","clienttweaks","tweakmyclient","pvp-tweaks","pvptweaks") }
-    @{ Name = "Ping Equalizer";    Keys = @("ping-equalizer","pingequalizer","ravenclaws-ping-equalizer","pwxtsf2r") }
-    @{ Name = "SnapTap";           Keys = @("snaptap","snap-tap","snaptapmod","snappytappy") }
-    @{ Name = "AutoAttack";        Keys = @("auto-attack","autoattack") }
-    @{ Name = "AutoClicker";       Keys = @("auto-clicker","autoclicker","r8axuw4u") }
-    @{ Name = "Soup Visuals";      Keys = @("soup-visual","soup-visuals","soupvisual","soupvisuals","soupapi","soup-api","qfosdn7t") }
-    @{ Name = "Enough Visuals";    Keys = @("enough-visuals","enoughvisuals","5otnefmh") }
-    @{ Name = "PulseVisuals";      Keys = @("pulsevisuals","pulse-visuals","pulsevisual") }
-    @{ Name = "FlyVisuals";        Keys = @("flyvisuals","fly-visuals","flylauncher","fly-launcher") }
-    @{ Name = "NovaVisuals";       Keys = @("novavisuals","nova-visuals") }
-    @{ Name = "TopkaVisuals";      Keys = @("topkavisuals","topka-visuals") }
-    @{ Name = "Visuals Client";    Keys = @("nightvisuals","catvisuals","deltavisuals","vortexvisuals","zovvisuals","rockstarvisuals","nursultanvisuals","celestialvisuals","wexsidevisuals","richvisuals") }
+    @{ Name = "Tweakeroo";                     Keys = @("tweakeroo") }
+    @{ Name = "TweakerMore";                   Keys = @("tweakermore") }
+    @{ Name = "Item Scroller";                 Keys = @("item-scroller","itemscroller") }
+    @{ Name = "Mouse Tweaks";                  Keys = @("mouse-tweaks","mousetweaks") }
+    @{ Name = "InvMove";                       Keys = @("invmove","inv-move") }
+    @{ Name = "ItemSwapper";                   Keys = @("itemswapper","item-swapper") }
+    @{ Name = "ItemSwapX";                     Keys = @("itemswapx","item-swap-x","itemswap-x") }
+    @{ Name = "Swap Helper";                   Keys = @("swap-helper","swaphelper") }
+    @{ Name = "AutoSwitch";                    Keys = @("autoswitch","auto-switch") }
+    @{ Name = "BetterPvP";                     Keys = @("better-pvp","betterpvp","xaerobetterpvp","xaeros-better-pvp") }
+    @{ Name = "ClickCrystals";                 Keys = @("clickcrystals","click-crystals","clickcrystal","click-crystal") }
+    @{ Name = "Tweaks";                        Keys = @("inventory-tweaks","inventorytweaks","inventorytweak","inventory-control-tweaks","inventory-profiles-next","client-tweaks","clienttweaks","tweakmyclient","pvp-tweaks","pvptweaks") }
+    @{ Name = "Ping Equalizer";                Keys = @("ping-equalizer","pingequalizer","ravenclaws-ping-equalizer","pwxtsf2r") }
+    @{ Name = "SnapTap";                       Keys = @("snaptap","snap-tap","snaptapmod","snappytappy") }
+    @{ Name = "AutoAttack";                    Keys = @("auto-attack","autoattack") }
+    @{ Name = "AutoClicker";                   Keys = @("auto-clicker","autoclicker","r8axuw4u") }
+    @{ Name = "AutoTotem";                     Keys = @("autototem","auto-totem") }
+    @{ Name = "Optimal Aim";                   Keys = @("optimal-aim","optimalaim") }
+    @{ Name = "ElytraSwap";                    Keys = @("elytraswap","elytra-swap") }
+    @{ Name = "ElytraMace";                    Keys = @("elytramace","elytra-mace") }
+    @{ Name = "MaceCore";                      Keys = @("macecore","mace-core") }
+    @{ Name = "Mace Attack Assistance";        Keys = @("mace-attack-assistance","maceattackassistance","mace-assist","maceassist") }
+    @{ Name = "PearlDetector";                 Keys = @("pearldetector","pearl-detector") }
+    @{ Name = "Accurate Block Placement";      Keys = @("accurate-block-placement","accurateblockplacement","accurate-block-placement-reborn","accurateblockplacementreborn") }
+    @{ Name = "SmartBlockPlacement";           Keys = @("smartblockplacement","smart-block-placement") }
+    @{ Name = "Fast Block Placement";          Keys = @("fastblockplacement","fast-block-placement") }
+    @{ Name = "Crystal Switcher";              Keys = @("crystal-switcher","crystalswitcher") }
+    @{ Name = "Shikaru's Crystal Optimizer";   Keys = @("shikarucrystaloptimizer","shikaruscrystaloptimizer","shikaru-crystal-optimizer","shikaruco") }
+    @{ Name = "Walksy Crystal Optimizer";      Keys = @("walksycrystaloptimizer","walksy-crystal-optimizer","walksycrystaloptimizermod") }
+    @{ Name = "lwfh Airplace";                 Keys = @("lwfh-airplace","lwfhairplace","airplace") }
+    @{ Name = "Vixsl's Ancient Side Crystals"; Keys = @("ancient-side-crystals","ancientsidecrystals","vixsl") }
+    @{ Name = "Hazel Crystal Optimizer (HCO)"; Keys = @("hazel-crystal-optimizer","hazelcrystaloptimizer","hazeloptimizer","hazel-optimizer") }
+    @{ Name = "Crystal Macro Mod";             Keys = @("crystal-macro","crystalmacro") }
+    @{ Name = "Auto Anchor Optimizer";         Keys = @("auto-anchor-optimizer","autoanchoroptimizer","anchor-optimizer","anchoroptimizer") }
+    @{ Name = "CrystalCore";                   Keys = @("crystalcore","crystal-core") }
+    @{ Name = "FilterKeys";                    Keys = @("filterkeys","filter-keys") }
+    @{ Name = "Ghast";                         Keys = @("ghast-client","ghastclient","ghast-mod","ghastmod") }
+    @{ Name = "Soup Visuals";                  Keys = @("soup-visual","soup-visuals","soupvisual","soupvisuals","soupapi","soup-api","qfosdn7t") }
+    @{ Name = "Enough Visuals";                Keys = @("enough-visuals","enoughvisuals","5otnefmh") }
+    @{ Name = "PulseVisuals";                  Keys = @("pulsevisuals","pulse-visuals","pulsevisual") }
+    @{ Name = "FlyVisuals";                    Keys = @("flyvisuals","fly-visuals","flylauncher","fly-launcher") }
+    @{ Name = "NovaVisuals";                   Keys = @("novavisuals","nova-visuals") }
+    @{ Name = "TopkaVisuals";                  Keys = @("topkavisuals","topka-visuals") }
+    @{ Name = "Visuals Client";                Keys = @("nightvisuals","catvisuals","deltavisuals","vortexvisuals","zovvisuals","rockstarvisuals","nursultanvisuals","celestialvisuals","wexsidevisuals","richvisuals") }
+)
+$script:BlacklistedExactShortRules = @(
+    @{ Name = "Ghast";                         Keys = @("ghast") }
+    @{ Name = "Hazel Crystal Optimizer (HCO)"; Keys = @("hco") }
 )
 $script:VisualsSafeExclusions = @("visual-workbench","visualworkbench","visual-overhaul","visualoverhaul","vibrant-visuals","slugs-vibrant-visuals")
 
@@ -4003,6 +4154,26 @@ function Get-BlacklistReasons {
                 }
             }
             if ($matched) { break }
+        }
+    }
+
+    # Exact / word-bounded matching for short restricted names (e.g. Ghast, HCO) to avoid false positives
+    $baseLow = if ($FilePath) { [System.IO.Path]::GetFileName($FilePath).ToLowerInvariant() } else { '' }
+    foreach ($srule in $script:BlacklistedExactShortRules) {
+        foreach ($sk in $srule.Keys) {
+            $idHit = $false
+            foreach ($t in $idTokens) {
+                if (($t -replace '[^a-z0-9]', '') -eq $sk) { $idHit = $true; break }
+            }
+            if ($idHit) {
+                & $addReason "$($srule.Name) — restricted mod (matched id/slug: $sk)"
+                break
+            }
+            $rxShort = '^' + [regex]::Escape($sk) + '(?:[-_.\s\d]|$)'
+            if (($ModName -and $ModName.Trim().ToLowerInvariant() -eq $sk) -or ($baseLow -and $baseLow -match $rxShort)) {
+                & $addReason "$($srule.Name) — restricted mod (matched: $sk)"
+                break
+            }
         }
     }
 
@@ -4077,9 +4248,7 @@ function Invoke-JarPipeline {
         $h = $hashes[$jar.FullName]
         if ($h -and -not $mrMap.ContainsKey($h)) { $megaItems.Add(@{ Hash = $h.ToUpper(); Path = $jar.FullName }) }
     }
-    $megaResults = Invoke-Parallel -Items @($megaItems) -Worker $megaWorker -Shared $null -Label "Megabase lookup"
-    $megaByPath = @{}
-    for ($i = 0; $i -lt $megaItems.Count; $i++) { $megaByPath[$megaItems[$i].Path] = $megaResults[$i] }
+    $megaByPath = Invoke-MegabaseLookup -Items @($megaItems)
 
     $trusted = @{}; $skipDeep = @{}; $skipObf = @{}; $extra = @{}; $blMap = @{}
     foreach ($jar in $files) {
@@ -4644,9 +4813,7 @@ foreach ($jar in $jarFiles) {
         $megaItems.Add(@{ Hash = $h.ToUpper(); Path = $jar.FullName })
     }
 }
-$megaResults = Invoke-Parallel -Items @($megaItems) -Worker $megaWorker -Shared $null -Label "Megabase lookup"
-$megaByPath = @{}
-for ($i = 0; $i -lt $megaItems.Count; $i++) { $megaByPath[$megaItems[$i].Path] = $megaResults[$i] }
+$megaByPath = Invoke-MegabaseLookup -Items @($megaItems)
 
 $extraFlags = @{}
 $relByPath  = @{}
